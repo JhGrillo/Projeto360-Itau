@@ -1,5 +1,13 @@
-
-Create or Alter procedure [itau].[ProcEstratificacaoHistorico360] as
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcEstratificacaoHistorico360]    Script Date: 14/12/2026 14:50:18 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   procedure [itau].[ProcEstratificacaoHistorico360] 
+	@DataReprocessamento date = null  /* opcional: reprocessa uma data específica */
+as
 
 ------------------------------> Descrição da procedure
 
@@ -18,33 +26,49 @@ Create or Alter procedure [itau].[ProcEstratificacaoHistorico360] as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcEstratificacao360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.EstratificacaoHistorico360',
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DataRef date = Coalesce(@DataReprocessamento, Convert(date, Getdate())),
+		@DataIni date,
+		@DataFim date,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
-        @LinhaErro int,
-		@DataIni datetime,
-		@DataFim datetime;
+        @LinhaErro int;
 
 /* Inicia o controle de logs */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
 
+------------------------------> Validações
+
+Set @Etapa = 'Validacoes';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* As tabelas filhas dependem do IdBase: sem a foto do dia (pan.ProcBase360) não há o que ligar */
+If not exists (Select 1 From itau.Base360 Where Data = @DataRef)
+    Throw 50006, 'itau.Base360 sem foto do dia: execute itau.ProcBase360 antes.', 1;
+
+Set @DataIni = Dateadd(mm,Datediff(mm,0,@DataRef),0);
+Set @DataFim = Convert(date,Getdate());
+
 ------------------------------> Criação de tabelas
+
+Set @Etapa = 'Criacao das tabelas temporarias';
 
 --- | Resumo
 
@@ -65,8 +89,7 @@ Create table #Resumo (
 
 ------------------------------> Insere dados em tabelas
 
-Set @DataIni = Dateadd(mm,Datediff(mm,0,Getdate()),0);
-Set @DataFim = Convert(date,Getdate());
+Set @Etapa = 'Carga das Tabelas';
 
 --- | Resumo
 
@@ -172,7 +195,13 @@ Group by
 	FaixaAtraso,
 	FaixaValor;
 
+Set @LinhasOrigem = @@Rowcount;
+
 ------------------------------> Persistencia final
+
+Set @Etapa = 'Persistencia Final';
+
+Begin Transaction;
 
 --- | Limpa histório de processamento
 
@@ -208,48 +237,69 @@ Select
 From #Resumo;
 
 Set @LinhasInseridas = @@RowCount;
-Set @DataHoraFim = Getdate();
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.[log].ProcControles
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
+
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case 
+                                when @DataRef > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataRef)
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaDestino = 'itau.EstratificacaoHistorico360',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

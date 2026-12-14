@@ -1,4 +1,11 @@
-Create or Alter Procedure [itau].[ProcManutencaoIndices] as
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcManutencaoIndices]    Script Date: 14/12/2026 14:59:38 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [itau].[ProcManutencaoIndices] as
 
 ------------------------------> Descrição da procedure
 

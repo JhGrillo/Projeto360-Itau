@@ -1,10 +1,21 @@
-Create or Alter Procedure dbo.ProcParcelas as 
+/****** Object:  StoredProcedure [dbo].[ProcParcelas]    Script Date: 14/12/2026 13:07:35 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [dbo].[ProcParcelas] 
+    @DataReprocessamento datetime2(3) = null  /* opcional: força releitura a partir desta data */
+as 
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcParcelas
+    Origem: cob.Parcelas
+    Destino: dbo.Parcelas
+    Estratégia: Cópia do dia (CargaDoDia = 1): parcelas abertas ('A') ou atualizadas ou devolvidas no dia. Primeira carga após o expurgo lê esse conjunto;
+                as demais trazem parcelas novas (Id > UltimoId) e as alteradas desde a última carga, upsert
     DataCriação: 22/07/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização: 05/10/2026
@@ -21,298 +32,396 @@ Create or Alter Procedure dbo.ProcParcelas as
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
-Set nocount on;
+Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcParcelas',
-    @Etapa varchar(100) = 'Inicio',
-    @UltimaAtualizacao datetime,
-    @MediaUltimasExecucoes int,
-    @MediaVolumetria int,
-    @Tabela varchar(25),
-    @IdExecucao int,
-    @LinhasOrigem int,
-    @LinhasInseridas int,
-    @LinhasAtualizadas int,
-    @LinhasTotaisDestino int,
-    @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-    @DataHoraFim datetime,
-    @MensagemErro varchar(max),
-    @NumeroErro int,
-    @LinhaErro int;
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Parcelas',
+        @Etapa varchar(100) = 'Inicio',
+        @IdExecucao int,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @UltimoId bigint,
+        @NovoUltimoId bigint,
+        @IdOrfaoMin bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @DataInicioCarga date,
+        @DiasReprocessamento smallint,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
+        @MensagemErro varchar(max),
+        @NumeroErro int,
+        @LinhaErro int,
+        @DataDia date,
+        @IdMaximoOrigem bigint;
 
 /* Inicia o controle de logs */
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin try
+
+------------------------------> Leitura do controle de carga
+
+Set @Etapa = 'Leitura do controle de carga';
+
+Select
+    @UltimoId = Isnull(UltimoId, 0),
+    @UltimaData = Coalesce(@DataReprocessamento, Dateadd(minute, -MargemMinutos, UltimaDataAtualizacao))
+From etl.ControleCarga
+Where
+    NomeTabela = @NomeTabela;
+
+If @@Rowcount = 0
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Dia de referência: hoje (ou a data de reprocessamento) */
+Set @DataDia = Convert(date, Coalesce(@DataReprocessamento, @Agora));
+
+/* Destino vazio (primeira carga do dia, após o expurgo, ou truncate manual) => lê o conjunto do dia do zero */
+If Not exists (Select 1 From dbo.Parcelas)
+    Set @UltimoId = 0;
+
+/* A janela de alterações nunca recua para antes do dia (a margem do watermark não puxa o dia anterior) */
+If @UltimaData is null or (@DataReprocessamento is null and @UltimaData < Convert(datetime2(3), @DataDia))
+    Set @UltimaData = Convert(datetime2(3), @DataDia);
+
+------------------------------> Criacao de tabelas temporarias
+
+Set @Etapa = 'Criacao das tabelas temporarias';
+
+Drop table if exists #Parcelas;
+Create table #Parcelas (
+    IdParcela int,
+    IdTitulo int,
+    IdOrigem tinyint,
+    NumeroParcela smallint,
+    IdSituacaoParcela char(1),
+    ValorPrincipal money,
+    DataVencimento date,
+    DataDevolucao date,
+    DataInclusao datetime,
+    IdUsuarioInclusao int,
+    DataAtualizacao datetime,
+    IdUsuarioAtualizacao int
+);
 
 ------------------------------> Carga das tabelas temporarias
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere novas parcelas na tabela
-
-Set @UltimaAtualizacao = (Select 
-                            Case
-                                when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day,-2,Convert(date,DataHoraInicio)))
-                                else Max(Convert(date,DataHoraInicio - 1))
-                            end
-                         From misitau.[log].ControleExecucoes
-                         Where
-                            NomeProcedure = 'ProcParcelas'
-                            and StatusExecucao = 'Concluida');
-
-If (Select top 1 IdParcela From misitau.dbo.Parcelas) is null 
+If @UltimoId = 0
 Begin
 
-    If Object_id('Tempdb..#ParcelasAbertas') Is not null Drop table #ParcelasAbertas;
+    /* Guarda o maior IdParcela da origem ANTES de ler: o controle passa a valer a partir dele, e o "Id > UltimoId"
+       traz só parcelas realmente novas (as antigas do dia entram pela situação ou pelas datas). */
+    Set @IdMaximoOrigem = (Select Max(IdParcela) From cob.Parcelas);
+
+    --- | Parcelas do dia: abertas, atualizadas ou devolvidas
+    Insert into #Parcelas With(Tablock) (
+                                        IdParcela,
+                                        IdTitulo,
+                                        IdOrigem,
+                                        NumeroParcela,
+                                        IdSituacaoParcela,
+                                        ValorPrincipal,
+                                        DataVencimento,
+                                        DataDevolucao,
+                                        DataInclusao,
+                                        IdUsuarioInclusao,
+                                        DataAtualizacao,
+                                        IdUsuarioAtualizacao
+                                        )
     Select
         a.IdParcela,
         a.IdTitulo,
         a.IdOrigem,
         a.NumeroParcela,
-        a.Tipo,
         a.IdSituacaoParcela,
         a.ValorPrincipal,
         a.DataVencimento,
-        a.DataPrevisaoDevolucao,
         a.DataDevolucao,
-        a.IdMotivoDevolucao,
         a.DataInclusao,
         a.IdUsuarioInclusao,
         a.DataAtualizacao,
-        a.IdUsuarioAtualizacao,
-        a.DataExclusao,
-        a.IdUsuarioExclusao,
-        a.ValidoDe,
-        a.ValidoAte
-    Into #ParcelasAbertas
-    From misitau.cob.Parcelas a
+        a.IdUsuarioAtualizacao
+    From cob.Parcelas a
     Where
         a.IdSituacaoParcela = 'A'
-        or a.DataAtualizacao >= @UltimaAtualizacao;
+        or a.DataAtualizacao >= @DataDia
+        or a.DataDevolucao >= @DataDia;
 
-    Set @LinhasOrigem = @@RowCount;
-    Set @Tabela = '#ParcelasAbertas';
+    Set @LinhasOrigem += @@Rowcount;
 
-end
-Else begin
+End
+Else
+Begin
 
-    If Object_id('Tempdb..#ParcelasAtualizadas') Is not null Drop table #ParcelasAtualizadas;
+    --- | Parcelas novas
+    Insert into #Parcelas With(Tablock) (
+                                        IdParcela,
+                                        IdTitulo,
+                                        IdOrigem,
+                                        NumeroParcela,
+                                        IdSituacaoParcela,
+                                        ValorPrincipal,
+                                        DataVencimento,
+                                        DataDevolucao,
+                                        DataInclusao,
+                                        IdUsuarioInclusao,
+                                        DataAtualizacao,
+                                        IdUsuarioAtualizacao
+                                    )
     Select
         a.IdParcela,
         a.IdTitulo,
         a.IdOrigem,
         a.NumeroParcela,
-        a.Tipo,
         a.IdSituacaoParcela,
         a.ValorPrincipal,
         a.DataVencimento,
-        a.DataPrevisaoDevolucao,
         a.DataDevolucao,
-        a.IdMotivoDevolucao,
         a.DataInclusao,
         a.IdUsuarioInclusao,
         a.DataAtualizacao,
-        a.IdUsuarioAtualizacao,
-        a.DataExclusao,
-        a.IdUsuarioExclusao,
-        a.ValidoDe,
-        a.ValidoAte
-    into #ParcelasAtualizadas
-    From misitau.cob.Parcelas a
+        a.IdUsuarioAtualizacao
+    From cob.Parcelas a
     Where
-        (a.DataAtualizacao >= @UltimaAtualizacao
-        or a.DataInclusao >= @UltimaAtualizacao)
-        and Not exists (Select
-                            1
-                        From misitau.dbo.Parcelas b With(nolock)
-                        Where
-                            a.IdParcela = b.IdParcela
-                            and Isnull(a.DataAtualizacao,'1900-01-01') = Isnull(b.DataAtualizacao,'1900-01-01'));
+        a.IdParcela > @UltimoId;
 
-    Set @LinhasOrigem = @@RowCount;
-    Set @Tabela = '#ParcelasAtualizadas';
+    Set @LinhasOrigem += @@Rowcount;
 
-end;
+    --- | Parcelas já carregadas que foram atualizadas ou devolvidas desde a última carga
+    Insert into #Parcelas With(Tablock) (
+                                        IdParcela,
+                                        IdTitulo,
+                                        IdOrigem,
+                                        NumeroParcela,
+                                        IdSituacaoParcela,
+                                        ValorPrincipal,
+                                        DataVencimento,
+                                        DataDevolucao,
+                                        DataInclusao,
+                                        IdUsuarioInclusao,
+                                        DataAtualizacao,
+                                        IdUsuarioAtualizacao
+                                    )
+    Select
+        a.IdParcela,
+        a.IdTitulo,
+        a.IdOrigem,
+        a.NumeroParcela,
+        a.IdSituacaoParcela,
+        a.ValorPrincipal,
+        a.DataVencimento,
+        a.DataDevolucao,
+        a.DataInclusao,
+        a.IdUsuarioInclusao,
+        a.DataAtualizacao,
+        a.IdUsuarioAtualizacao
+    From cob.Parcelas a
+    Where
+        a.IdParcela <= @UltimoId
+        and (a.DataAtualizacao >= @UltimaData
+             or a.DataDevolucao >= @DataDia);
+
+    Set @LinhasOrigem += @@Rowcount;
+
+End;
 
 ------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-If @Tabela = '#ParcelasAbertas' 
-Begin 
-    Create nonclustered index IxParcelas on #ParcelasAbertas (IdParcela);
-End
-Else Begin 
-    Create nonclustered index IxParcelas on #ParcelasAtualizadas (IdParcela);
-End;
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgParcelas on #Parcelas (IdParcela);
+
+------------------------------> Tratamento de orfaos (FK)
+
+Set @Etapa = 'Tratamento de orfaos';
+
+/* Parcela cujo título não está no destino não entra. Só as parcelas NOVAS seguram o controle (releitura na próxima carga):
+   parcelas antigas sem título (de outra carteira, por exemplo) ficam de fora sem puxar o controle para trás. */
+Select 
+    @IdOrfaoMin = Min(s.IdParcela)
+From #Parcelas s
+Where
+    @UltimoId > 0
+    and s.IdParcela > @UltimoId
+    and Not exists (Select 1 
+                    From dbo.Titulos p 
+                    Where 
+                        p.IdTitulo = s.IdTitulo);
+
+Delete s
+From #Parcelas s
+Where
+    Not exists (Select 1    
+                From dbo.Titulos p 
+                Where 
+                    p.IdTitulo = s.IdTitulo);
+
+Set @LinhasDescartadas = @@Rowcount;
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Select 
+    @NovoUltimoId = Coalesce(@IdMaximoOrigem, Max(IdParcela)) 
+From #Parcelas;
+
+If @IdOrfaoMin is not null and @IdOrfaoMin - 1 < Isnull(@NovoUltimoId, @IdOrfaoMin)
+    Set @NovoUltimoId = @IdOrfaoMin - 1;
+
+/* Marca d'água de data: maior DataAtualizacao lida, nunca antes do início do dia */
+Select 
+    @NovaUltimaData = Max(DataAtualizacao)
+From #Parcelas
+Where
+    DataAtualizacao <= Dateadd(day, 1, @Agora); /* ignora datas futuras inválidas */
+
+If @NovaUltimaData is null or @NovaUltimaData < Convert(datetime2(3), @DataDia)
+    Set @NovaUltimaData = Convert(datetime2(3), @DataDia);
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
 
-Declare @SQL nvarchar(max) = N'
-Insert into misitau.dbo.Parcelas (
-                                IdParcela,
-                                IdTitulo,
-                                IdOrigem,
-                                NumeroParcela,
-                                Tipo,
-                                IdSituacaoParcela,
-                                ValorPrincipal,
-                                DataVencimento,
-                                DataPrevisaoDevolucao,
-                                DataDevolucao,
-                                IdMotivoDevolucao,
-                                DataInclusao,
-                                IdUsuarioInclusao,
-                                DataAtualizacao,
-                                IdUsuarioAtualizacao,
-                                DataExclusao,
-                                IdUsuarioExclusao,
-                                ValidoDe,
-                                ValidoAte
-                                )
-Select
-    IdParcela,
-    IdTitulo,
-    IdOrigem,
-    NumeroParcela,
-    Tipo,
-    IdSituacaoParcela,
-    ValorPrincipal,
-    DataVencimento,
-    DataPrevisaoDevolucao,
-    DataDevolucao,
-    IdMotivoDevolucao,
-    DataInclusao,
-    IdUsuarioInclusao,
-    DataAtualizacao,
-    IdUsuarioAtualizacao,
-    DataExclusao,
-    IdUsuarioExclusao,
-    ValidoDe,
-    ValidoAte
-From ' + @Tabela + ' a
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.IdTitulo = s.IdTitulo,
+    d.IdOrigem = s.IdOrigem,
+    d.NumeroParcela = s.NumeroParcela,
+    d.IdSituacaoParcela = s.IdSituacaoParcela,
+    d.ValorPrincipal = s.ValorPrincipal,
+    d.DataVencimento = s.DataVencimento,
+    d.DataDevolucao = s.DataDevolucao,
+    d.DataInclusao = s.DataInclusao,
+    d.IdUsuarioInclusao = s.IdUsuarioInclusao,
+    d.DataAtualizacao = s.DataAtualizacao,
+    d.IdUsuarioAtualizacao = s.IdUsuarioAtualizacao
+From dbo.Parcelas d
+Inner join #Parcelas s on s.IdParcela = d.IdParcela
 Where
-    Not exists (Select 1
-                From misitau.dbo.Parcelas b With(nolock)
-                Where
-                    a.IdParcela = b.IdParcela)';
+    Exists (Select s.IdTitulo, s.IdOrigem, s.NumeroParcela, s.IdSituacaoParcela, s.ValorPrincipal, s.DataVencimento, s.DataDevolucao, s.DataInclusao,
+                   s.IdUsuarioInclusao, s.DataAtualizacao, s.IdUsuarioAtualizacao
+            Except
+            Select d.IdTitulo, d.IdOrigem, d.NumeroParcela, d.IdSituacaoParcela, d.ValorPrincipal, d.DataVencimento, d.DataDevolucao, d.DataInclusao,
+                   d.IdUsuarioInclusao, d.DataAtualizacao, d.IdUsuarioAtualizacao);
 
-Exec sp_executesql @SQL;
+Set @LinhasAtualizadas = @@Rowcount;
 
-Set @LinhasInseridas = @@RowCount;
+--- | Insere registros novos
 
-------------------------------> Atualizacao de dados
+Insert into dbo.Parcelas (
+                            IdParcela,
+                            IdTitulo,
+                            IdOrigem,
+                            NumeroParcela,
+                            IdSituacaoParcela,
+                            ValorPrincipal,
+                            DataVencimento,
+                            DataDevolucao,
+                            DataInclusao,
+                            IdUsuarioInclusao,
+                            DataAtualizacao,
+                            IdUsuarioAtualizacao
+                        )
+Select
+    s.IdParcela,
+    s.IdTitulo,
+    s.IdOrigem,
+    s.NumeroParcela,
+    s.IdSituacaoParcela,
+    s.ValorPrincipal,
+    s.DataVencimento,
+    s.DataDevolucao,
+    s.DataInclusao,
+    s.IdUsuarioInclusao,
+    s.DataAtualizacao,
+    s.IdUsuarioAtualizacao
+From #Parcelas s
+Where
+    Not exists (Select 1 
+                From dbo.Parcelas d 
+                Where 
+                    d.IdParcela = s.IdParcela);
 
-Set @Etapa = 'Atualizacao de dados';
+Set @LinhasInseridas = @@Rowcount;
 
---- | Atualiza campos da tabela fisica
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
 
-If @Tabela = '#ParcelasAtualizadas'
-begin
+Update etl.ControleCarga
+Set UltimoId = Case 
+                    when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                    else @UltimoId 
+                end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
 
-    Update a
-    Set a.IdOrigem = b.IdOrigem,
-        a.Tipo = b.Tipo,
-        a.IdSituacaoParcela = b.IdSituacaoParcela,
-        a.DataPrevisaoDevolucao = b.DataPrevisaoDevolucao,
-        a.DataDevolucao = b.DataDevolucao,
-        a.IdMotivoDevolucao = b.IdMotivoDevolucao,
-        a.DataAtualizacao = b.DataAtualizacao,
-        a.IdUsuarioAtualizacao = b.IdUsuarioAtualizacao,
-        a.DataExclusao = b.DataExclusao,
-        a.IdUsuarioExclusao = b.IdUsuarioExclusao,
-        a.ValidoDe = b.ValidoDe,
-        a.ValidoAte = b.ValidoAte
-    From misitau.dbo.Parcelas a With(nolock)
-    inner join #ParcelasAtualizadas b on a.IdParcela = b.IdParcela
-    Where
-        Isnull(a.DataAtualizacao, '1900-01-01') <> Isnull(b.DataAtualizacao, '1900-01-01');
+Commit Transaction;
 
-end;
+------------------------------> Controles de log
 
-Set @LinhasAtualizadas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + Isnull(@LinhasAtualizadas,0);
-
-Set @MediaUltimasExecucoes = (Select 
-                                avg (LinhasTotaisDestino)
-                              From (Select top 10
-                                        LinhasTotaisDestino
-                                    From misitau.log.ControleVolumes With(nolock)
-                                    Where   
-                                        NomeTabelaDestino = 'dbo.Parcelas'
-                                    Order by
-                                        IdControleVolume desc) a);
-
-Set @MediaVolumetria = (Select
-                            avg (LinhasTotaisDestino)
-                        From (Select
-                                Max(LinhasTotaisDestino) as LinhasTotaisDestino
-                              From
-                                misitau.log.ControleVolumes With(nolock)
-                              Where
-                                NomeTabelaDestino = 'dbo.Parcelas'
-                              Group by
-                                Convert(date, DataExecucao)) a);
-
-If @LinhasTotaisDestino > @MediaUltimasExecucoes and @LinhasTotaisDestino >= @MediaVolumetria * 0.75
-Begin
-    Update Statistics misitau.dbo.Parcelas With Sample 10 Percent;
-End;
-
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
     @NomeTabelaOrigem = 'cob.Parcelas',
-    @NomeTabelaDestino = 'dbo.Parcelas',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

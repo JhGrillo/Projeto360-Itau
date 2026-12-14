@@ -1,10 +1,23 @@
-Create or Alter Procedure itau.ProcBaseMailing360 as 
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcBaseMailing360]    Script Date: 14/12/2026 14:48:32 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [itau].[ProcBaseMailing360] 
+	@DataReprocessamento date = null
+as 
 
 ----------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
-    Nome: ProcBaseMailing360
+	Nome: ProcBaseMailing360
+	Origem: misitau.misitau.dbo.Mailing, Carteiras + pan.Base360
+	Destino: itau.BaseMailing360
+	Estratégia: Incremental do dia (insere novos IdBase, atualiza IdRetirada). Devedor com vários registros no mailing
+				é ativo se algum estiver ativo.
     DataCriação: 12/08/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização: 02/10/2026
@@ -23,37 +36,49 @@ Create or Alter Procedure itau.ProcBaseMailing360 as
 
 */
 
-----------------------------> Definições de variaveis e controles de ambiente
+------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcBaseMailing360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.BaseMailing360',
         @Etapa varchar(100) = 'Inicio',
-		@UltimaAtualizacao datetime,
         @IdExecucao int,
-		@MediaUltimasExecucoes int,
-        @MediaVolumetria int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DataRef date = Coalesce(@DataReprocessamento, Convert(date, Getdate())),
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
 /* Inicia o controle de logs */
-Exec dbDataDwItau.log.ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
 
-------------------------------> Criação de tabelas
+------------------------------> Validação do controle de carga
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+------------------------------> Validação da foto do dia
+
+Set @Etapa = 'Validacao da foto do dia';
+
+/* As tabelas filhas dependem do IdBase: sem a foto do dia (pan.ProcBase360) não há o que ligar */
+If not exists (Select 1 From itau.Base360 Where Data = @DataRef)
+    Throw 50006, 'itau.Base360 sem foto do dia: execute itau.ProcBase360 antes.', 1;
+
+------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
@@ -61,7 +86,7 @@ Set @Etapa = 'Criacao das tabelas temporarias';
 
 If Object_id('Tempdb..#Base') Is not null Drop table #Base;
 Create table #Base (
-	IdBase int,
+	IdBase int primary key,
 	Data datetime,
 	CodigoReferencia smallint,
 	IdDevedor int,
@@ -75,21 +100,24 @@ Create table #Mailing (
 	IdDevedor int,
 	IdCarteira int,
 	CodigoReferencia smallint,
-	IdRetirada int
+	IdRetirada int,
+	Primary key (IdDevedor, CodigoReferencia)
 );
 
 --- | MailingFinal
 
 If Object_id('Tempdb..#MailingFinal') Is not null Drop table #MailingFinal;
 Create table #MailingFinal (
-	IdBase int,
+	IdBase int primary key,
 	Data datetime,
 	IdDevedor int,
 	IdTitulo int,
 	IdRetirada int
 );
 
-------------------------------> Insere dados em tabelas
+------------------------------> Carga das tabelas temporarias
+
+Set @Etapa = 'Carga das tabelas temporarias';
 
 --- | Base
 
@@ -108,7 +136,7 @@ Select
 	IdTitulo
 From dbDataDwItau.itau.Base360 a With(nolock)
 Where
-	Data >= Convert(date,Getdate())
+	Data >= @DataRef
 	and Not Exists (Select 1 
 					From 
 						dbDataDwItau.itau.BaseMailing360 b With(nolock) 
@@ -116,21 +144,15 @@ Where
 						a.IdBase = b.IdBase
 					);
 
-/*
-	Criação de index não clusterizado
-	Obs: Feito fora de etapa pois favorece no carregamento de dados na tabela final
-*/
-
-Create nonclustered index IxBase on #Base (IdDevedor, CodigoReferencia) Include (Data, IdTitulo);
 
 --- | Mailing
 
-Insert into #Mailing (
-					IdDevedor,
-					IdCarteira,
-					CodigoReferencia,
-					IdRetirada
-					)
+Insert into #Mailing With(Tablock) (
+									IdDevedor,
+									IdCarteira,
+									CodigoReferencia,
+									IdRetirada
+								   )
 Select
 	a.IdDevedor,
 	a.IdCarteira,
@@ -138,13 +160,6 @@ Select
 	a.IdRetirada
 From misitau.misitau.dbo.Mailing a With(nolock)
 Inner join misitau.misitau.dbo.Carteiras b With(nolock) on a.IdCarteira = b.IdCarteira;
-
-/*
-	Criação de index não clusterizado
-	Obs: Feito fora de etapa pois favorece no carregamento de dados na tabela final
-*/
-
-Create nonclustered index IxMailing on #Mailing (IdDevedor, CodigoReferencia) Include (IdRetirada);
 
 --- | Mailing final
 
@@ -167,26 +182,21 @@ Inner join #Base b on a.IdDevedor = b.IdDevedor
 
 Set @LinhasOrigem = @@RowCount;
 
-/*
-	Criação de index não clusterizado
-	Obs: Feito fora de etapa pois favorece no carregamento de dados na tabela final
-*/
-
-Create nonclustered index IxMailingFinal on #MailingFinal (IdBase) Include (Data, IdDevedor, IdTitulo, IdRetirada);
-
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
+
+--- | Novos
 
 Insert into dbDataDwItau.itau.BaseMailing360 (
-											IdBase,
-											Data,
-											IdDevedor,
-											IdTitulo,
-											IdRetirada
-											)
+											  IdBase,
+											  Data,
+											  IdDevedor,
+											  IdTitulo,
+											  IdRetirada
+											 )
 Select
 	IdBase,
 	Data,
@@ -202,90 +212,83 @@ Where
 
 Set @LinhasInseridas = @@RowCount;
 
-------------------------------> Atualizacao de dados
+--- | Alterados (mudou IdRetirada)
 
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
-
-Update a
-Set a.IdRetirada = b.IdRetirada
-From dbDataDwItau.itau.BaseMailing360 a With(nolock)
-Inner join #MailingFinal b With(nolock) on a.IdBase = b.IdBase
+Update b
+Set b.IdRetirada = a.IdRetirada,
+    b.DataHoraAtualizacao = Getdate()
+From itau.BaseMailing360 b
+Inner join #MailingFinal a on a.IdBase = b.IdBase
 Where
-	Isnull(a.IdRetirada,0) <> Isnull(b.IdRetirada,0);
+    Exists (Select a.IdRetirada 
+            Except 
+            Select b.IdRetirada);
 
 Set @LinhasAtualizadas += @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + isnull(@LinhasAtualizadas, 0);
 
-Set @MediaUltimasExecucoes = (Select 
-                                avg (LinhasTotaisDestino)
-                              From (Select top 10
-										LinhasTotaisDestino
-                                    From dbDataDwItau.log.ControleVolumes With(nolock)
-                                    Where   
-                                        NomeTabelaDestino = 'itau.BaseMailing360'
-                                    Order by
-                                        IdControleVolume desc) a);
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
 
-Set @MediaVolumetria = (Select
-							avg (LinhasTotaisDestino)
-						From (Select
-								Max(LinhasTotaisDestino) as LinhasTotaisDestino
-							  From
-								dbDataDwItau.log.ControleVolumes With(nolock)
-							  Where
-								NomeTabelaDestino = 'itau.BaseMailing360'
-							  Group by
-								Convert(date, DataExecucao)) a);
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case 
+                                when @DataRef > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataRef)
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
 
-If @LinhasTotaisDestino > @MediaUltimasExecucoes and @LinhasTotaisDestino >= @MediaVolumetria * 0.75
-Begin
-    Update Statistics dbDataDwItau.itau.BaseMailing360 With Sample 10 Percent;
-End;
+Commit Transaction;
 
-Set @DataHoraFim = Getdate();
+------------------------------> Controles de log
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.log.ProcControles
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'misitau.dbo.Mailing',
-    @NomeTabelaDestino = 'itau.BaseMailing360',
+    @NomeTabelaOrigem = 'mispan.dbo.Mailing',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasAtualizadas = @LinhasAtualizadas,
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
-End try
+End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

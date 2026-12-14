@@ -1,10 +1,23 @@
-Create or Alter Procedure itau.ProcPagamentos360 as 
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcPagamentos360]    Script Date: 14/12/2026 14:51:26 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [itau].[ProcPagamentos360] 
+	@DataReprocessamento date = null  /* opcional: reprocessa uma data específica */
+as 
 
 ------------------------------> Descrição da procedure
 
 /*
 	Padrão de escrita: PascalCase
 	Nome: ProcPagamentos360
+	Origem: misiatu.misitau.dbo.Acordos, TiposAcordos, StatusAcordos, OrigensAcordos, AcordosParcelasNegociadas, AcordosParcelasPagar, Usuarios
+	Destino: misitau.Pagamentos360
+	Estratégia: Janela móvel (etl.Parametros DiasReprocessoPagamentos, padrão 3, máximo 7): relê os pagamentos da janela
+				e insere os que ainda não existem, na foto do dia do pagamento.
 	DataCriação: 12/08/2026
 	Criado por: Leonardo Matheus Talarico
 	DataAtualização: 17/08/2026
@@ -21,49 +34,65 @@ Create or Alter Procedure itau.ProcPagamentos360 as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcPagamentos360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.Pagamentos360',
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-		@DataPagamento datetime,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DataRef date = Coalesce(@DataReprocessamento, Convert(date, Getdate())),
+        @DiasReprocesso int,
+        @DataIni date,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
+/* Janela de reprocesso dos pagamentos (padrão 3, máximo 7) */
+Select
+    @DiasReprocesso = Try_convert(int, Valor)
+From etl.Parametros
+Where
+    NomeParametro = 'DiasReprocessoPagamentos';
+
+Set @DiasReprocesso = Case when Isnull(@DiasReprocesso, 3) > 7 then 7 else Isnull(@DiasReprocesso, 3) end;
+Set @DataIni = Dateadd(day, -@DiasReprocesso, @DataRef);
+
 /* Inicia o controle de logs */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Validação do controle de carga
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+------------------------------> Validação da foto do dia
+
+Set @Etapa = 'Validacao da foto do dia';
+
+/* As tabelas filhas dependem do IdBase: sem a foto do dia (pan.ProcBase360) não há o que ligar */
+If not exists (Select 1 From itau.Base360 Where Data = @DataRef)
+    Throw 50006, 'itau.Base360 sem foto do dia: execute itau.ProcBase360 antes.', 1;
 
 --------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Base
-
-if object_id('Tempdb..#Base') Is not null Drop Table #Base;
-Create table #Base (
+Drop Table if exists #Pagamentos;
+Create table #Pagamentos (
 	IdBase int,
 	Data datetime,
-	IdDevedor int,
-	IdTitulo int
-);
-
---- | Pagamentos
-
-if object_id('Tempdb..#Pagamentos') Is not null Drop Table #Pagamentos;
-Create table #Pagamentos (
 	IdAcordo int,
 	TipoAcordo varchar(32),
 	IdDevedor int,
@@ -77,50 +106,11 @@ Create table #Pagamentos (
 	DataAprovacaoProposta datetime,
 	StatusAcordo varchar(64),
 	IdOrigemAcordo char(2)
-)
-
---- | Pagamentos Final
-
-if object_id('Tempdb..#PagamentosFinal') Is not null Drop Table #PagamentosFinal;
-Create table #PagamentosFinal (
-	IdBase int,
-	Data datetime,
-	IdAcordo int,
-	TipoAcordo varchar(32),
-	IdDevedor int,
-	IdTitulo int,
-	Plano int,
-	NumeroParcela int,
-	ValorPago money,
-	Referencia varchar(64),
-	Proposta char(1),
-	DataAprovacaoProposta datetime,
-	StatusAcordo varchar(64),
-	IdOrigemAcordo char(2)
 );
 
 ------------------------------> Carga das tabelas temporarias
 
 Set @Etapa = 'Carga das tabelas temporarias';
-
-Set @DataPagamento = (Select Min(DataPagamento) From misitau.misitau.dbo.AcordosParcelasPagar With(nolock));
-
---- | Base
-
-Insert into #Base (
-				   IdBase,
-				   Data,
-				   IdDevedor,
-				   IdTitulo
-				  )
-Select
-	IdBase,
-	Data,
-	IdDevedor,
-	IdTitulo
-From dbDataDwItau.itau.Base360 With(nolock)
-Where
-	Data >= @DataPagamento;
 
 --- | Pagamentos
 
@@ -159,37 +149,64 @@ Inner join misitau.misitau.dbo.AcordosParcelasNegociadas c With(nolock) on a.IdA
 Inner join misitau.misitau.dbo.AcordosParcelasPagar d With(nolock) on a.IdAcordo = d.IdAcordo
 Inner join misitau.misitau.dbo.Usuarios e With(nolock) on a.IdNegociadorResponsavel = e.IdUsuario
 Inner join misitau.misitau.dbo.StatusAcordos f With(nolock) on a.IdStatusAcordo = f.IdStatusAcordo
-Inner join misitau.misitau.dbo.OrigemAcordos g With(nolock) on a.IdAcordo = g.IdAcordo
+Left join (Select 
+			o.IdAcordo,
+			Max(o.IdOrigemAcordo) as IdOrigemAcordo
+		   From
+			misitau.misitau.dbo.OrigemAcordos o
+		   Group by
+			o.IdAcordo) g on a.IdAcordo = g.IdAcordo
 Where
-	d.DataPagamento >= @DataPagamento;
+	d.DataPagamento >= @DataIni
+	and d.DataPagamento < Dateadd(day, 1, @DataRef);
 
---- | Pagamentos Final
+Set @LinhasOrigem = @@RowCount;
 
-Insert into #PagamentosFinal (
-							IdBase,
-							Data,
-							IdAcordo,
-							TipoAcordo,
-							IdDevedor,
-							IdTitulo,
-							Plano,
-							NumeroParcela,
-							ValorPago,
-							Referencia,
-							Proposta,
-							DataAprovacaoProposta,
-							StatusAcordo,
-							IdOrigemAcordo
-							 )
+Create clustered index IxPagamentos on #Pagamentos (IdAcordo, NumeroParcela, IdTitulo);
+
+------------------------------> Persistencia final
+
+Set @Etapa = 'Persistencia final';
+
+/* Pagamentos sem título/devedor na foto do dia do pagamento (não geram IdBase) */
+Select
+    @LinhasDescartadas = Count(*)
+From #Pagamentos a
+Where
+    Not exists (Select 1
+                From itau.Base360 b
+                Where 
+                    b.Data = a.DataPagamento
+                    and b.IdDevedor = a.IdDevedor
+                    and b.IdTitulo = a.IdTitulo);
+
+Begin Transaction;
+
+Insert into dbDataDwItau.itau.Pagamentos360 (
+											 IdBase,
+											 Data,
+											 IdAcordo,
+											 TipoAcordo,
+											 IdDevedor,
+											 IdTitulo,
+											 Plano,
+											 NumeroParcela,
+											 ValorPago,
+											 Referencia,
+											 Proposta,
+											 DataAprovacaoProposta,
+											 StatusAcordo,
+											 IdOrigemAcordo
+											)
 Select
 	b.IdBase,
-	a.DataPagamento,
+	b.Data,
 	a.IdAcordo,
 	a.TipoAcordo,
-	a.IdDevedor,
-	a.IdTitulo,
-	a.Plano,
-	a.NumeroParcela,
+	b.IdDevedor,
+	b.IdTitulo,
+	b.Plano,
+	b.NumeroParcela,
 	a.ValorPago,
 	a.Referencia,
 	a.Proposta,
@@ -197,64 +214,9 @@ Select
 	a.StatusAcordo,
 	a.IdOrigemAcordo
 From #Pagamentos a
-inner join #Base b on a.IdDevedor = b.IdDevedor
-					  and a.IdTitulo = b.IdTitulo
-					  and a.DataPagamento = b.Data
-Where
-	not exists (Select 1
-					From dbDataDwItau.itau.Pagamentos360 c With(nolock)
-					Where 
-						b.IdBase = c.IdBase
-						and a.IdAcordo = c.IdAcordo
-						and a.NumeroParcela = c.NumeroParcela);
-
-Set @LinhasOrigem = @@RowCount;
-
-------------------------------> Criacao de índices
-
-Set @Etapa = 'Criacao de indices';
-
-/* Cria index não clusterizado */
-Create nonclustered index IxPagamentos on #PagamentosFinal (IdBase, IdAcordo, NumeroParcela);
-
-------------------------------> Persistencia final
-
-Set @Etapa = 'Persistencia final';
-
---- | Tabela fisica
-
-Insert into dbDataDwItau.itau.Pagamentos360 (
-											IdBase,
-											Data,
-											IdAcordo,
-											TipoAcordo,
-											IdDevedor,
-											IdTitulo,
-											Plano,
-											NumeroParcela,
-											ValorPago,
-											Referencia,
-											Proposta,
-											DataAprovacaoProposta,
-											StatusAcordo,
-											IdOrigemAcordo
-											)
-Select
-	IdBase,
-	Data,
-	IdAcordo,
-	TipoAcordo,
-	IdDevedor,
-	IdTitulo,
-	Plano,
-	NumeroParcela,
-	ValorPago,
-	Referencia,
-	Proposta,
-	DataAprovacaoProposta,
-	StatusAcordo,
-	IdOrigemAcordo
-From #PagamentosFinal a
+inner join itau.Base360 b on b.Data = a.DataPagamento
+							 and b.IdDevedor = a.IdDevedor
+							 and b.IdTitulo = a.IdTitulo
 Where
 	not exists (Select 1
 				From dbDataDwItau.itau.Pagamentos360 b With(nolock)
@@ -264,49 +226,70 @@ Where
 					and a.NumeroParcela = b.NumeroParcela);
 
 Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = Isnull(@LinhasInseridas, 0);
-Set @DataHoraFim = Getdate();
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.[log].ProcControles
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
+
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case 
+                                when @DataRef > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataRef)
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaDestino = 'itau.Pagamentos360',
+    @NomeTabelaOrigem = 'misitau.dbo.Acordos',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

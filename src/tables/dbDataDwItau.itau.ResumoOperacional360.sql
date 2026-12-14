@@ -14,5 +14,6 @@ Create table dbDataDwItau.itau.ResumoOperacional360 (
 	Atendimento int,
 	CPC int,
 	Acordo int,
-	ValorAcordo money
+	ValorAcordo money,
+	ValorAcordoRegularizacao money
 );

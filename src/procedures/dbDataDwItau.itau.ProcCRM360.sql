@@ -1,11 +1,24 @@
-Create or Alter procedure itau.ProcCRM360 as
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcCRM360]    Script Date: 14/12/2026 14:48:54 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER procedure [itau].[ProcCRM360] 
+	@DataReprocessamento date = null  /* opcional: reprocessa uma data específica */
+as
 
 ----------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
-    Nome: ProcCRM360
-    DataCriação: 07/08/2026
+	Nome: ProcCRM360
+	Origem: misitau.misitau.dbo.Ocorrencias, Eventos, TiposOcorrencias, TiposEventos, Ligacoes, OrigensLigacoes, Usuarios
+	Destino: itau.CRM360
+	Estratégia: Incremental do dia (1 linha por TipoRegistro + IdRegistroOrigem), ligado ao IdBase da foto do dia.
+	Regras: Atendimento = IdOrigem fora de (1, 5) ou com acordo | CPC = IdClassificacao 1 | Acordo = IdAcordo preenchido
+		DataCriação: 07/08/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização: 13/08/2026
     Atualizado por: João Henrique Cavalheiro Grillo
@@ -14,72 +27,54 @@ Create or Alter procedure itau.ProcCRM360 as
 	13/08/2026 João Henrique Cavalheiro Grillo: Incluido na tabela as marcações de Atendimento, CPC e Acordo.
 */
 
-----------------------------> Definições de variaveis e controles de ambiente
+------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcCRM360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.CRM360',
         @Etapa varchar(100) = 'Inicio',
-		@UltimaAtualizacao datetime,
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DataRef date = Coalesce(@DataReprocessamento, Convert(date, Getdate())),
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
 /* Inicia o controle de logs */
-Exec dbDataDwItau.log.ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Validação do controle de carga
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+------------------------------> Validação da foto do dia
+
+Set @Etapa = 'Validacao da foto do dia';
+
+/* As tabelas filhas dependem do IdBase: sem a foto do dia (pan.ProcBase360) não há o que ligar */
+If not exists (Select 1 From itau.Base360 Where Data = @DataRef)
+    Throw 50006, 'itau.Base360 sem foto do dia: execute itau.ProcBase360 antes.', 1;
 
 ------------------------------> Criação de tabelas
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Base
-
-If Object_id('Tempdb..#Base') Is not null Drop table #Base;
-Create table #Base (
-	IdBase int,
-	Data datetime,
-	IdDevedor int,
-	IdTitulo int
-);
-
---- | CRM
-
 If Object_id('Tempdb..#CRM') Is not null Drop table #CRM;
 Create table #CRM (
-	Data datetime,
-	IdDevedor int,
-	IdTitulo int,
-	CodigoOcorrencia varchar(32),
-	TipoOcorrencia varchar(64),
-	IdLigacao int,
-	IdOrigemLigacao char(2),
-	DDD char(2),
-	Numero char(9),
-	Chave varchar(256),
-	IdAcordo int,
-	Referencia varchar(64),
-	IdOrigem int,
-	IdClassificacao tinyint
-);
-
---- | CRMFinal
-
-If Object_id('Tempdb..#CRMFinal') Is not null Drop table #CRMFinal;
-Create table #CRMFinal (
 	IdBase int,
 	Data datetime,
 	IdDevedor int,
@@ -95,22 +90,12 @@ Create table #CRMFinal (
 	Referencia varchar(64),
 	Atendimento int,
 	CPC int,
-	Acordo int
+	Acordo int,
+	IdOrigem int,
+	IdClassificacao int
 );
 
 ------------------------------> Insere dados em tabelas
-
---- | Base
-
-Insert into #Base
-Select
-	IdBase,
-	Data,
-	IdDevedor,
-	IdTitulo
-From itau.Base360 With(nolock)
-Where
-	Data >= Convert(date,Getdate());
 
 --- | CRM
 
@@ -151,26 +136,27 @@ Inner join misitau.misitau.dbo.TiposOcorrencias b With(nolock) on a.IdTipoOcorre
 Left join misitau.misitau.dbo.Ligacoes c With(nolock) on a.IdLigacao = c.IdLigacao
 Left join misitau.misitau.dbo.Usuarios d With(nolock) on a.IdUsuarioInclusao = d.IdUsuario
 Where
-	a.DataOcorrencia >= Convert(date,Getdate());
+	a.DataOcorrencia >= @DataRef
+	and a.DataOcorrencia < Dateadd(day, 1, @DataRef);
 
 Set @LinhasOrigem = @@RowCount;
 
 /* Eventos */
 Insert into #CRM (
-				Data,
-				IdDevedor,
-				IdTitulo,
-				CodigoOcorrencia,
-				TipoOcorrencia,
-				IdLigacao,
-				IdOrigemLigacao,
-				DDD,
-				Numero,
-				Chave,
-				Referencia,
-				IdOrigem,
-				IdClassificacao
-				)
+				  Data,
+				  IdDevedor,
+				  IdTitulo,
+				  CodigoOcorrencia,
+				  TipoOcorrencia,
+				  IdLigacao,
+				  IdOrigemLigacao,
+				  DDD,
+				  Numero,
+				  Chave,
+				  Referencia,
+				  IdOrigem,
+				  IdClassificacao
+				 )
 Select
 	a.DataEvento,
 	a.IdDevedor,
@@ -190,30 +176,51 @@ Inner join misitau.misitau.dbo.TiposEventos b With(nolock) on a.IdTipoEvento = b
 Left join misitau.misitau.dbo.Ligacoes c With(nolock) on a.IdLigacao = c.IdLigacao
 Left join misitau.misitau.dbo.Usuarios d With(nolock) on a.IdUsuarioInclusao = d.IdUsuario
 Where
-	a.DataEvento >= Convert(date,Getdate());
+	a.DataEvento >= @DataRef
+	and a.DataEvento < Dateadd(day, 1, @DataRef);
 
 Set @LinhasOrigem += @@RowCount;
 
---- | CRM final
+Create nonclustered index IxCRM on #CRM (Data);
 
-Insert into #CRMFinal (
-					IdBase,
-					Data,
-					IdDevedor,
-					IdTitulo,
-					CodigoOcorrencia,
-					TipoOcorrencia,
-					IdLigacao,
-					IdOrigemLigacao,
-					DDD,
-					Numero,
-					Chave,
-					IdAcordo,
-					Referencia,
-					Atendimento,
-					CPC,
-					Acordo
-					)
+------------------------------> Persistencia final
+
+Set @Etapa = 'Persistencia final';
+
+/* Registros sem título/devedor na foto do dia não geram IdBase */
+Select
+    @LinhasDescartadas = Count(*)
+From #CRM a
+Where
+    Not exists (Select 1
+                From itau.Base360 b
+                Where 
+                    b.Data = @DataRef
+                    and b.IdDevedor = a.IdDevedor
+                    and b.IdTitulo = a.IdTitulo);
+
+Begin Transaction;
+
+--- | Tabela fisica
+
+Insert into dbDataDwItau.itau.CRM360 (
+									  IdBase,
+									  Data,
+									  IdDevedor,
+									  IdTitulo,
+									  CodigoOcorrencia,
+									  TipoOcorrencia,
+									  IdLigacao,
+									  IdOrigemLigacao,
+									  DDD,
+									  Numero,
+									  Chave,
+									  IdAcordo,
+									  Referencia,
+									  Atendimento,
+									  CPC,
+									  Acordo
+									)
 Select
 	b.IdBase,
 	a.Data,
@@ -228,56 +235,13 @@ Select
 	a.Chave,
 	a.IdAcordo,
 	a.Referencia,
-	Case when a.IdOrigem not in (1,5) or a.IdAcordo is not null then 1 end as Atendimento,
-	Case when a.IdClassificacao = 1 then 1 end as CPC,
-	Case when a.IdAcordo is not null then 1 end as Acordo
+	a.Atendimento,
+	a.CPC,
+	a.Acordo
 From #CRM a
-Inner join #Base b on a.IdDevedor = b.IdDevedor
-				      and a.IdTitulo = b.IdTitulo
-					  and Convert(date,a.Data) = b.Data;
-
-------------------------------> Persistencia final
-
-Set @Etapa = 'Persistencia final';
-
---- | Tabela fisica
-
-Insert into dbDataDwItau.itau.CRM360 (
-									IdBase,
-									Data,
-									IdDevedor,
-									IdTitulo,
-									CodigoOcorrencia,
-									TipoOcorrencia,
-									IdLigacao,
-									IdOrigemLigacao,
-									DDD,
-									Numero,
-									Chave,
-									IdAcordo,
-									Referencia,
-									Atendimento,
-									CPC,
-									Acordo
-									)
-Select
-	IdBase,
-	Data,
-	IdDevedor,
-	IdTitulo,
-	CodigoOcorrencia,
-	TipoOcorrencia,
-	IdLigacao,
-	IdOrigemLigacao,
-	DDD,
-	Numero,
-	Chave,
-	IdAcordo,
-	Referencia,
-	Atendimento,
-	CPC,
-	Acordo
-From #CRMFinal a
+inner join itau.Base360 b on b.Data = @DataRef
+							 and b.IdDevedor = a.IdDevedor
+							 and b.IdTitulo = a.IdTitulo
 Where
 	Not exists (Select 1
 				From dbDataDwItau.itau.CRM360 b With(nolock)
@@ -286,49 +250,70 @@ Where
 					and a.Data = b.Data);
 
 Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
-Set @DataHoraFim = Getdate();
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.log.ProcControles
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
+
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case 
+                                when @DataRef > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataRef)
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'misitau.dbo.Ocorrencias + misitau.dbo.Eventos',
-    @NomeTabelaDestino = 'dbDataDWItau.itau.CRM360',
+    @NomeTabelaOrigem = 'misitau.dbo.Ocorrencias + Eventos',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasAtualizadas = @LinhasAtualizadas,
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
-End try
+End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

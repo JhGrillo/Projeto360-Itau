@@ -1,10 +1,20 @@
-Create or Alter Procedure dbo.ProcEscob as 
+/****** Object:  StoredProcedure [dbo].[ProcEscob]    Script Date: 14/12/2026 15:02:23 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [dbo].[ProcEscob] 
+   @DataReprocessamento datetime2(3) = null  /* opcional: força releitura a partir desta data */ 
+as 
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
-    Nome: ProcEscob
+    Nome: ProcDevedores
+    Origem: cli.Escob
+    Destino: dbo.Escob
+    Estratégia: Incremental: novos por chave (> UltimoId) + alterados por DataAtualizacao (>= watermark - margem), upsert
     DataCriação: 30/07/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização: 02/10/2026
@@ -21,41 +31,66 @@ Create or Alter Procedure dbo.ProcEscob as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set nocount on;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcEscob',
-    @Etapa varchar(100) = 'Inicio',
-    @IdEscob int,
-    @UltimaAtualizacao datetime,
-    @MediaUltimasExecucoes int,
-    @MediaVolumetria int,
-    @IdExecucao int,
-    @LinhasOrigem int,
-    @LinhasInseridas int,
-    @LinhasAtualizadas int,
-    @LinhasTotaisDestino int,
-    @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-    @DataHoraFim datetime,
-    @MensagemErro varchar(max),
-    @NumeroErro int,
-    @LinhaErro int;
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Escob',
+        @Etapa varchar(100) = 'Inicio',
+        @IdExecucao int,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @UltimoId bigint,
+        @NovoUltimoId bigint,
+        @IdOrfaoMin bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @DataInicioCarga date,
+        @DiasReprocessamento smallint,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
+        @MensagemErro varchar(max),
+        @NumeroErro int,
+        @LinhaErro int;
 
 
 /* Inicia o controle de logs */
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT
+    @IdExecucao = @IdExecucao Output;
 
 Begin try
+
+------------------------------> Leitura do controle de carga
+
+Set @Etapa = 'Leitura do controle de carga';
+
+Select
+    @UltimoId = Isnull(UltimoId, 0),
+    @UltimaData = Coalesce(@DataReprocessamento, Dateadd(minute, -MargemMinutos, UltimaDataAtualizacao), DataInicioCarga),
+    @DataInicioCarga = DataInicioCarga,
+    @DiasReprocessamento = DiasReprocessamento
+From etl.ControleCarga
+Where
+    NomeTabela = @NomeTabela;
+
+If @@Rowcount = 0
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Destino vazio (primeira carga, truncate manual ou expurgo) => recomeça do zero */
+If Not exists (Select 1 From dbo.Escob)
+Begin
+    Set @UltimoId = 0;
+    Set @UltimaData = Coalesce(@DataReprocessamento, @DataInicioCarga);
+End;
+
 ------------------------------> Criacao das tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Escob
-
-If Object_id('Tempdb..#Escob') Is not null Drop table #Escob;
+Drop table if exists #Escob;
 Create table #Escob (
     IdEscob int,
     IdDevedor int,
@@ -68,56 +103,95 @@ Create table #Escob (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere devedores novos ou atualizados
-
-Set @IdEscob = (Select Max(IdEscob) From misitau.dbo.Escob With(nolock));
-Set @UltimaAtualizacao = (Select 
-                            Case
-                                when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day,-2,Convert(date,DataHoraInicio)))
-                                else Max(Convert(date,DataHoraInicio - 1))
-                            end
-                          From misitau.[log].ControleExecucoes
-                          Where
-                            NomeProcedure = 'ProcEscob'
-                            and StatusExecucao = 'Concluida');
-
-Insert into #Escob (
-                    IdEscob,
-                    IdDevedor,
-                    IdTitulo,
-                    Cluster,
-                    DataAtualizacao
-                    )
+--- | Registros novos (chave maior que a última carregada)
+Insert into #Escob With(Tablock) (
+                                  IdEscob,
+                                  IdDevedor,
+                                  IdTitulo,
+                                  Cluster,
+                                  DataAtualizacao
+                                 )
 Select
-    IdEscob,
-    IdDevedor,
-    IdTitulo,
-    Cluster,
-    DataAtualizacao
+    a.IdEscob,
+    a.IdDevedor,
+    a.IdTitulo,
+    a.Cluster,
+    a.DataAtualizacao
 From misitau.cli.Escob a
 Where
-    (IdEscob > Isnull(@IdEscob,0)
-    or DataAtualizacao >= @UltimaAtualizacao)
-    and Not exists (Select 1
-                    From misitau.dbo.Escob b With(nolock)
-                    Where
-                        a.IdEscob = b.IdEscob
-                        and Isnull(a.DataAtualizacao,'1900-01-01') = Isnull(b.DataAtualizacao,'1900-01-01'));
+    a.IdEscob > @UltimoId;
 
-Set @LinhasOrigem = @@RowCount;
+If @UltimaData is not null
+Begin
 
-------------------------------> Criacao de indices
+    --- | Registros já carregados que foram alterados na origem
+    Insert into #Escob With(Tablock) (
+                                      IdEscob,
+                                      IdDevedor,
+                                      IdTitulo,
+                                      Cluster,
+                                      DataAtualizacao
+                                     )
+    Select
+        a.IdEscob,
+        a.IdDevedor,
+        a.IdTitulo,
+        a.Cluster,
+        a.DataAtualizacao
+    From cli.Escob a
+    Where
+        a.DataAtualizacao >= @UltimaData
+        and a.IdEscob <= @UltimoId;
+
+    Set @LinhasOrigem += @@Rowcount;
+
+End;
+
+------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxEscob on #Escob (IdEscob);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgEscob on #Escob (IdEscob);
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Select 
+    @NovoUltimoId = Max(IdEscob) 
+From #Escob;
+
+If @IdOrfaoMin is not null and @IdOrfaoMin - 1 < Isnull(@NovoUltimoId, @IdOrfaoMin)
+    Set @NovoUltimoId = @IdOrfaoMin - 1;
+
+Select 
+    @NovaUltimaData = Max(DataAtualizacao)
+From #Escob
+Where
+    DataAtualizacao <= Dateadd(day, 1, @Agora); /* ignora datas futuras inválidas */
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
+
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.IdDevedor = s.IdDevedor,
+    d.IdTitulo = s.IdTitulo,
+    d.Cluster = s.Cluster,
+    d.DataAtualizacao = s.DataAtualizacao
+From dbo.Escob d
+Inner join #Escob s on s.IdEscob = d.IdEscob
+Where
+    Exists (Select s.IdDevedor, s.IdTitulo, s.Cluster, s.DataAtualizacao
+            Except
+            Select d.IdDevedor, d.IdTitulo, d.Cluster, d.DataAtualizacao);
+
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere registros novos
 
 Insert into misitau.dbo.Escob (
                             IdEscob,
@@ -141,92 +215,86 @@ Where
 
 Set @LinhasInseridas = @@RowCount;
 
-------------------------------> Atualizacao de dados
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
 
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
-
-Update a
-Set a.Cluster = b.Cluster,
-    a.DataAtualizacao = b.DataAtualizacao
-From misitau.dbo.Escob a With(nolock)
-Inner join #Escob b With(nolock) on a.IdEscob = b.IdEscob
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
 Where
-    Isnull(a.DataAtualizacao,'1900-01-01') <> Isnull(b.DataAtualizacao,'1900-01-01');
+    NomeTabela = @NomeTabela;
 
-Set @LinhasAtualizadas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + @LinhasAtualizadas;
+Commit Transaction;
 
-Set @MediaUltimasExecucoes = (Select 
-                                avg (LinhasTotaisDestino)
-                              From (Select top 10
-                                        LinhasTotaisDestino
-                                    From misitau.log.ControleVolumes With(nolock)
-                                    Where   
-                                        NomeTabelaDestino = 'dbo.Escob'
-                                    Order by
-                                        IdControleVolume desc) a);
+------------------------------> Atualizacao de estatisticas
 
-Set @MediaVolumetria = (Select
-                            avg (LinhasTotaisDestino)
-                        From (Select
-                                Max(LinhasTotaisDestino) as LinhasTotaisDestino
-                              From
-                                misitau.log.ControleVolumes With(nolock)
-                              Where
-                                NomeTabelaDestino = 'dbo.Escob'
-                              Group by
-                                Convert(date, DataExecucao)) a);
+Set @Etapa = 'Atualizacao de estatisticas';
 
-If @LinhasTotaisDestino > @MediaUltimasExecucoes and @LinhasTotaisDestino >= @MediaVolumetria * 0.75
-Begin
-    Update Statistics misitau.dbo.Escob With Sample 10 Percent;
-End;
+/* Atualiza quando a modificação acumulada passa de 10% das linhas */
+If Exists (Select 1
+           From sys.stats a
+           Cross apply sys.dm_db_stats_properties(a.object_id, a.stats_id) b
+           Where
+               a.object_id = Object_id(@NomeTabela)
+               and b.modification_counter >= b.rows * 0.10)
+    Update statistics dbo.Escob With sample 10 percent;
 
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+------------------------------> Controles de log
 
-/* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria controles de log (LinhasDescartadas registra os títulos marcados como retirados) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'cli.Escob',
-    @NomeTabelaDestino = 'dbo.Escob',
+    @NomeTabelaOrigem = 'dbo.Escob',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;
+

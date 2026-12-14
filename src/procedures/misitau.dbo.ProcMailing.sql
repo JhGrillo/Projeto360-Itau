@@ -1,14 +1,27 @@
-Create or alter Procedure dbo.ProcMailing as 
+/****** Object:  StoredProcedure [dbo].[ProcMailing]    Script Date: 14/12/2026 15:03:06 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER Procedure [dbo].[ProcMailing] as
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcMailing
+    Origem: log.Mailing (time de projetos), cob.Parcelas, cob.Titulos, oco.Ocorrencias, cli.PromessaPagamento
+    Destino: dbo.Mailing
+    Estratégia: Cópia do dia (CargaDoDia = 1) com regra de estado. O time de projetos gera o mailing do dia seguinte às 21h30
+                em log.Mailing; às 22h dbo.Mailing é expurgada (etl.TabelasExpurgo) e a primeira carga da manhã copia essa versão.
+                Insere os devedores novos do mailing e marca IdRetirada:
+                    1 = devolução ou bloqueio | 2 = saiu do mailing de origem (só antes de @HoraLimiteExclusao h)
+                A partir de @HoraCorte h a procedure não carrega nada: dbo.Mailing recém-expurgada não pode receber o mailing do dia seguinte.
+                Tudo em uma transação, junto com etl.ControleCarga.
     DataCriação: 03/08/2026
     Criado por: Leonardo Matheus Talarico
-    DataAtualização: 18/08/2026
-    Atualizado por: Leonardo Matheus Talarico
+    DataAtualização: 24/08/2026
+    Atualizado por: João Henrique Cavalheiro Grillo
 
     Descrição atualização: (Data, Atualizado por, Descrição, git)
 
@@ -21,336 +34,312 @@ Create or alter Procedure dbo.ProcMailing as
     24/08/2026 João Henrique Cavalheiro Grillo: Foi feito uma condicional para quando for atualizada as informações na tabela
     impedindo assim que após o horário em que a tabela do time de projetos é truncada, não seja feita nenhuma atualização
     após às 20h
-*/  
+*/
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcMailing',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Mailing',
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @Hoje date,
+        @Ontem date,
+        @FimOntem datetime,
+        @IdTipoOcorrenciaBloqueio int = 350,
+        @IdProdutoColchao int = 9,
+        @HoraLimiteExclusao tinyint = 8,
+        @HoraCorte tinyint = 22,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
+
+Set @Hoje = Convert(date, @Agora);
+Set @Ontem = Dateadd(day, -1, @Hoje);
 
 --/* Inicia o controle de logs */
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Horário de corte (depois do expurgo das 22h não carrega)
+
+If Datepart(hour, @Agora) >= @HoraCorte
+Begin
+
+    Update etl.ControleCarga
+    Set DataUltimaCarga = log.FnDataHoraAtual(),
+        IdUltimaExecucao = @IdExecucao
+    Where
+        NomeTabela = @NomeTabela;
+
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Concluida';
+
+    Return;
+
+End;
+
+------------------------------> Validacao do controle de carga
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
 
 ------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Origem
+--- | Mailing atual do time de projetos
 
-if Object_id(N'Tempdb..#DadosOrigem') is not null Drop Table #DadosOrigem 
-Create Table #DadosOrigem (
-    IdDevedor int,
-    IdCarteira int,
-    IdRetirada int
-);
-
---- | Mailing
-
-if Object_id(N'Tempdb..#Mailing') is not null Drop Table #Mailing 
-Create Table #Mailing (
-    IdDevedor int,
-    IdCarteira int,
-    IdRetirada int
-);
-
---- | Devolucoes
-
-if Object_id(N'Tempdb..#Devolucoes') is not null Drop Table #Devolucoes  
-Create Table #Devolucoes (
-    IdDevedor int,
-    IdCarteira int
-);
-
---- | Ocorrências devoluções
-
-If Object_id(N'Tempdb..#OcorrenciasDevolucoes') Is not null Drop table #OcorrenciasDevolucoes;
-Create table #OcorrenciasDevolucoes (
+Drop table if exists #DadosOrigem;
+Create table #DadosOrigem (
     IdCarteira smallint,
-    IdDevedor int,
-    Complemento varchar(256)
+    IdDevedor int not null
+);
+
+--- | Devedores a retirar (IdRetirada = 1)
+
+Drop table if exists #Devolucoes;
+Create table #Devolucoes (
+    IdCarteira smallint,
+    IdDevedor int not null
 );
 
 ------------------------------> Carga das tabelas temporarias
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere novos acordos na tabela de origem
+--- | Mailing de origem
 
-Insert into #DadosOrigem (
-                          IdCarteira,
-                          IdDevedor
-                          )
-Select 
-    IdCarteira,
-    IdDevedor
-From misitau.log.Mailing;
-
-/* Cria index clusterizado 
-Obs: Este index é criado fora da etapa de index devido a necessidade de performance no comparativo abaixo.
-*/
-Create nonclustered Index IxMailing on #DadosOrigem (IdDevedor, IdCarteira);
-
---- | Devolucoes
-
-With DevolucoesCTE as (
-    Select distinct
-        b.IdCarteira,
-        b.IdDevedor
-    From misitau.cob.Parcelas a
-    Inner join misitau.cob.Titulos b on a.IdTitulo = b.IdTitulo
-    Where
-        Convert(date, a.DataDevolucao) = Convert(date, Dateadd(hour,-3,Getdate()-1))
-),
-
-AtivosCTE as (
-    Select
-        b.IdCarteira,
-        b.IdDevedor
-    From misitau.cob.Parcelas a 
-    Inner join misitau.cob.Titulos b on a.IdTitulo = b.IdTitulo
-    Where
-        a.IdSituacaoParcela = 'A'
-)
-
-Insert into #Devolucoes (
-                        IdCarteira,
-                        IdDevedor
-                        )
-Select
-    IdCarteira,
-    IdDevedor
-From DevolucoesCTE a
-Where
-    Not exists (Select 1
-                From AtivosCTE b
-                Where
-                    a.IdCarteira = b.IdCarteira
-                    and a.IdDevedor = b.IdDevedor)
-    and Exists (Select 1
-                From misitau.dbo.Mailing c With(nolock)
-                Where 
-                    a.IdCarteira = c.IdCarteira
-                    and a.IdDevedor = c.IdDevedor
-                    and c.IdRetirada is null);
-
-Set @LinhasOrigem = @@RowCount;
-
---- | Ocorrências
-
-With OcorrenciasCTE as (
-    Select distinct
-        b.IdCarteira,
-        a.IdDevedor,
-        'Colchão' as Complemento
-    From misitau.oco.Ocorrencias a
-    Inner join misitau.cob.Titulos b on a.IdTitulo = b.IdTitulo
-    Where
-        a.DataOcorrencia = Convert(date, Dateadd(hour,-3,Getdate()-1))
-        and a.IdTipoOcorrencia = 350
-        and b.IdProduto = 9
-    union
-    Select distinct
-        Convert(int,null) as IdCarteira,
-        IdDevedor,
-        Complemento
-    From misitau.oco.Ocorrencias a
-    Where
-        DataOcorrencia > Convert(date, Dateadd(hour,-3,Getdate()-1))
-        and IdTipoOcorrencia in (350)
-    union
-    Select distinct
-        Convert(int,null) as IdCarteira,
-        a.IdDevedor,
-        'Remessa' as Complemento
-    From misitau.cli.PromessaPagamento a
-    Where
-        a.DataVencimento > Convert(date, Dateadd(hour,-3,Getdate()-1))
-)
-
-Insert into #OcorrenciasDevolucoes (
-                                    IdCarteira,
-                                    IdDevedor,
-                                    Complemento
+Insert into #DadosOrigem With(Tablock) (
+                                        IdCarteira,
+                                        IdDevedor
                                     )
-Select
-    IdCarteira,
-    IdDevedor,
-    Complemento
-From OcorrenciasCTE;
+Select distinct
+    a.IdCarteira,
+    a.IdDevedor
+From log.Mailing a
+Where
+    a.IdDevedor is not null;
+
+Set @LinhasOrigem = @@Rowcount;
+
+--- | Devoluções: devedor com parcela devolvida ontem, sem nenhuma parcela aberta e ainda ativo no mailing
+
+Set @Etapa = 'Carga das devolucoes';
+
+Insert into #Devolucoes With(Tablock) (
+                                        IdCarteira,
+                                        IdDevedor
+                                      )
+Select distinct
+    b.IdCarteira,
+    b.IdDevedor
+From cob.Parcelas a
+Inner join cob.Titulos b on b.IdTitulo = a.IdTitulo
+Where
+    a.DataDevolucao >= @Ontem
+    and a.DataDevolucao < @Hoje
+    and Not exists (Select 1
+                    From cob.Parcelas c
+                    Inner join cob.Titulos d on d.IdTitulo = c.IdTitulo
+                    Where
+                        d.IdCarteira = b.IdCarteira
+                        and d.IdDevedor = b.IdDevedor
+                        and c.IdSituacaoParcela = 'A')
+    and (Exists (Select 1
+                     From dbo.Mailing m
+                     Where
+                         m.IdCarteira = b.IdCarteira
+                         and m.IdDevedor = b.IdDevedor
+                         and m.IdRetirada is null)
+             or (Not exists (Select 1
+                             From dbo.Mailing m
+                             Where
+                                 m.IdCarteira = b.IdCarteira
+                                 and m.IdDevedor = b.IdDevedor)
+                 and Exists (Select 1
+                             From #DadosOrigem o
+                             Where
+                                 o.IdCarteira = b.IdCarteira
+                                 and o.IdDevedor = b.IdDevedor)));
+
+--- | Bloqueio 'Colchão': ocorrência de ontem, produto @IdProdutoColchao, ainda ativo no mailing
+
+Set @Etapa = 'Carga dos bloqueios (Colchão)';
 
 Insert into #Devolucoes (
-                        IdCarteira,
-                        IdDevedor
+                            IdCarteira,
+                            IdDevedor
                         )
-Select
-    IdCarteira,
-    IdDevedor
-From #OcorrenciasDevolucoes a
+Select distinct
+    b.IdCarteira,
+    a.IdDevedor
+From oco.Ocorrencias a
+Inner join cob.Titulos b on b.IdTitulo = a.IdTitulo
 Where
-    (Complemento in ('Colchão','Remessa')
-    or Complemento like '%BAIXA PGTO DO / DT PGTO%')
-    and Exists (Select 1
-                From misitau.dbo.Mailing c With(nolock)
-                Where
-                    a.IdCarteira = c.IdCarteira
-                    and a.IdDevedor = c.IdDevedor
-                    and c.IdRetirada is null);
-
-Set @LinhasOrigem += @@RowCount;
-
---- | Mailing
-
-Insert into #Mailing (
-                     IdCarteira,
-                     IdDevedor
-                     )
-Select
-    IdCarteira,
-    IdDevedor
-From #DadosOrigem a
-Where 
-    Not exists (Select 1
-                From misitau.dbo.Mailing b With(nolock)
-                Where 
-                    a.IdDevedor = b.IdDevedor
-                    and a.IdCarteira = b.IdCarteira);
-
-Set @LinhasOrigem += @@RowCount;
+    a.DataOcorrencia >= @Ontem
+    and a.DataOcorrencia <= @FimOntem
+    and a.IdTipoOcorrencia = @IdTipoOcorrenciaBloqueio
+    and b.IdProduto = @IdProdutoColchao
+    and (Exists (Select 1
+                     From dbo.Mailing m
+                     Where
+                         m.IdCarteira = b.IdCarteira
+                         and m.IdDevedor = a.IdDevedor
+                         and m.IdRetirada is null)
+             or (Not exists (Select 1
+                             From dbo.Mailing m
+                             Where
+                                 m.IdCarteira = b.IdCarteira
+                                 and m.IdDevedor = a.IdDevedor)
+                 and Exists (Select 1
+                             From #DadosOrigem o
+                             Where
+                                 o.IdCarteira = b.IdCarteira
+                                 and o.IdDevedor = a.IdDevedor)));
 
 ------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-
-Create nonclustered index IxMailing on #Mailing (IdDevedor, IdCarteira);
+Create clustered index CxDadosOrigem on #DadosOrigem (IdDevedor, IdCarteira);
+Create clustered index CxDevolucoes on #Devolucoes (IdDevedor, IdCarteira);
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
 
-Insert into misitau.dbo.Mailing (
-                                IdCarteira,
-                                IdDevedor
-                                )
+--- | Insere devedores novos do mailing (comparação com nulo tratada: devedor sem carteira não duplica)
+
+Insert into dbo.Mailing (
+                        IdCarteira,
+                        IdDevedor
+                    )
 Select
     a.IdCarteira,
     a.IdDevedor
-From #Mailing a
+From #DadosOrigem a
 Where
     Not exists (Select 1
-                From misitau.dbo.Mailing b With(nolock)
+                From dbo.Mailing b
                 Where
-                    a.IdDevedor = b.IdDevedor
-                    and a.IdCarteira = b.IdCarteira);
+                    b.IdDevedor = a.IdDevedor
+                    and (b.IdCarteira = a.IdCarteira
+                         or (b.IdCarteira is null 
+                             and a.IdCarteira is null)));
 
-Set @LinhasInseridas = @@RowCount;
+Set @LinhasInseridas = @@Rowcount;
 
-------------------------------> Atualizacao de dados
-
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
-
-/*
-    1 - Devolucoes
-    2 - Exclusao mailing
-*/
+--- | Retira devolvidos e bloqueados (IdRetirada = 1)
 
 Update a
 Set a.IdRetirada = 1
-From misitau.dbo.Mailing a
+From dbo.Mailing a
 Where
     Exists (Select 1
             From #Devolucoes b
             Where
-                Isnull(a.IdCarteira,b.IdCarteira) = b.IdCarteira
-                and a.IdDevedor = b.IdDevedor);
+                b.IdDevedor = a.IdDevedor
+                and (b.IdCarteira is null
+                     or Isnull(a.IdCarteira, b.IdCarteira) = b.IdCarteira));
 
-Set @LinhasAtualizadas = @@RowCount;
+Set @LinhasAtualizadas = @@Rowcount;
 
-If Datepart(hour,@DataHoraInicio) < 8
+--- | Retira quem saiu do mailing de origem (IdRetirada = 2)
+
+If Datepart(hour, @Agora) < @HoraLimiteExclusao
+   and Exists (Select 1 From #DadosOrigem)
 Begin
 
-	Update a
-	Set a.IdRetirada = 2
-	From misitau.dbo.Mailing a
-	Where
-		IdRetirada is null
-		and Not Exists (Select 1
-						From #DadosOrigem b
-						Where
-							Isnull(a.IdCarteira,b.IdCarteira) = b.IdCarteira
-							and a.IdDevedor = b.IdDevedor);
+    Update a
+    Set a.IdRetirada = 2
+    From dbo.Mailing a
+    Where
+        a.IdRetirada is null
+        and Not exists (Select 1
+                        From #DadosOrigem b
+                        Where
+                            b.IdDevedor = a.IdDevedor
+                            and Isnull(a.IdCarteira, b.IdCarteira) = b.IdCarteira);
 
-end;
+    Set @LinhasAtualizadas += @@Rowcount;
 
-Set @LinhasAtualizadas += @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + isnull(@LinhasAtualizadas, 0);
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+End;
+
+--- | Atualiza controle de carga na mesma transação
+
+Update etl.ControleCarga
+Set DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
     @NomeTabelaOrigem = 'log.Mailing',
-    @NomeTabelaDestino = 'dbo.Mailing',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
-    @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasAtualizadas = @LinhasAtualizadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

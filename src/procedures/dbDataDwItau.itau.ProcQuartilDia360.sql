@@ -1,10 +1,20 @@
-Create or Alter Procedure itau.ProcQuartilDia360 as 
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcQuartilDia360]    Script Date: 14/12/2026 14:51:57 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [itau].[ProcQuartilDia360] 
+	@DataIni date = null,   /* padrão: hoje - etl.Parametros 'DiasReprocessoResumos' */
+	@DataFim date = null    /* padrão: hoje */
+as 
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
-    Nome: ProcBase360
+    Nome: ProcQuartilDia360
     DataCriação: 20/10/2026
     Criado por: Leonardo Matheus Talarico
     DataAtualização:
@@ -15,48 +25,57 @@ Create or Alter Procedure itau.ProcQuartilDia360 as
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
---set Nocount on;
+Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcQuartilDia360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.QuartilDia360',
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-		@MediaUltimasExecucoes int,
-        @MediaVolumetria int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DiasReprocesso int,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
-        @LinhaErro int,
-		@DataIni datetime,
-		@DataFim datetime;
+        @LinhaErro int;
+
+/* Janela: [@DataIni, @DataFim]. Padrão: últimos N dias (etl.Parametros 'DiasReprocessoResumos') até hoje */
+Select
+    @DiasReprocesso = Try_convert(int, Valor)
+From etl.Parametros
+Where
+    NomeParametro = 'DiasReprocessoResumos';
+
+Set @DataIni = Dateadd(month, Datediff(month, 0, Getdate()),0);
+Set @DataFim = Dateadd(day, Datediff(day, 0, Getdate()),0);
 
 /* Inicia o controle de logs */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
 
-------------------------------> Limpeza de tabela
+------------------------------> Validação do controle de carga
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+If @DataIni > @DataFim
+    Throw 50030, 'Janela inválida: @DataIni maior que @DataFim.', 1;
+
+/* O Quartil nasce da Base do mês: sem o último dia dela não há o que resumir */
+If not exists (Select 1 From itau.Base360 Where Data = @DataFim)
+    Throw 50007, 'itau.Base360 sem dados do dia: execute itau.Base360 antes.', 1;
+
+--------------------------------> Limpeza de tabela
 
 Set @Etapa = 'Limpeza de tabela';
-
---- | Limpeza da tabela do inicio do mês até a data de hoje
-
-Set @DataIni = Dateadd(month, Datediff(month, 0, Getdate()),0);
-Set @DataFim = Dateadd(day, Datediff(day, 0, Getdate()),0) + '23:59';
-
-Delete 
-from dbDataDwItau.itau.QuartilDia360
-Where
-	Data between @DataIni and @DataFim;
 
 ------------------------------> Criacao de tabelas temporarias
 
@@ -64,7 +83,7 @@ Set @Etapa = 'Criação das tabelas temporarias';
 
 --- | Quartil Dia 360
 
-If Object_id('Tempdb..#QuartilDia360') Is not null Drop table #QuartilDia360;
+Drop table if exists #QuartilDia360;
 Create Table #QuartilDia360 (
 	Data datetime,
 	CodigoReferencia int,
@@ -301,7 +320,6 @@ IcmCTE as (
 	Select 
 		Year(a.Data) as Ano,
 		Month(a.Data) as Mes,
-		a.Data,
 		CodigoReferencia,
 		Carteira,
 		b.DiaUtil,
@@ -348,7 +366,7 @@ Insert into #QuartilDia360 (
 							Quartil
 							)
 Select Distinct
-	Data,
+	@DataFim as Data,
 	CodigoReferencia,
 	Carteira,
 	DiaUtil,
@@ -358,29 +376,54 @@ Select Distinct
 	Nome,
 	Coordenador,
 	Supervisor,
-	ValorCaixa,
-	ValorRegularizacao,
-	MetaCaixa,
-	MetaRegularizacao,
-	ICMCaixa,
-	ICMRegularizacao,
-	((ValorCaixa / DiaUtil) *  DiasUteisMes) as ValorCaixaProjetado,
-	Case When Cluster = 'WO' then cast(null as money) else ((ValorRegularizacao / DiaUtil) * DiasUteisMes) end as ValorRegularizacaoProjetado,
-	((ValorCaixa / DiaUtil) * DiasUteisMes) / MetaCaixa as IcmProjetadoCaixa,
-	((ValorRegularizacao / DiaUtil) * DiasUteisMes) / MetaRegularizacao as IcmProjetadoRegularizacao,
+	Sum(ValorCaixa) as ValorCaixa,
+	Sum(ValorRegularizacao) as ValorRegularizacao,
+	Sum(distinct MetaCaixa) as MetaCaixa,
+	Sum(distinct MetaRegularizacao) as MetaRegularizacao,
+	Sum(ICMCaixa) as ICMCaixa,
+	Sum(ICMRegularizacao) as ICMRegularizacao,
+	((Sum(ValorCaixa) / DiaUtil) *  DiasUteisMes) as ValorCaixaProjetado,
+	Case When Cluster = 'WO' then cast(null as money) else ((Sum(ValorRegularizacao) / DiaUtil) * DiasUteisMes) end as ValorRegularizacaoProjetado,
+	((Sum(ValorCaixa) / DiaUtil) * DiasUteisMes) / MetaCaixa as IcmProjetadoCaixa,
+	((Sum(ValorRegularizacao) / DiaUtil) * DiasUteisMes) / MetaRegularizacao as IcmProjetadoRegularizacao,
 	Case 
-		When Cluster = 'WO' then ntile(4) OVER (PARTITION BY Ano, Mes, Data, DiaUtil, CodigoReferencia, Carteira, SubProduto, Cluster ORDER BY ICMCaixa DESC)
-		Else ntile(4) OVER (PARTITION BY Ano, Mes, Data, DiaUtil, CodigoReferencia, Carteira, SubProduto, Cluster ORDER BY ((ICMCaixa + IcmRegularizacao) / 2) DESC) 
+		When Cluster = 'WO' then ntile(4) OVER (PARTITION BY CodigoReferencia, Carteira, SubProduto, Cluster ORDER BY ICMCaixa DESC)
+		Else ntile(4) OVER (PARTITION BY CodigoReferencia, Carteira, SubProduto, Cluster ORDER BY ((ICMCaixa + IcmRegularizacao) / 2) DESC) 
 	End as Quartil
 From IcmCTE		
 Where
-	Nome is not null;
+	Nome is not null
+Group by
+	CodigoReferencia,
+	Carteira,
+	DiaUtil,
+	SubProduto,
+	Cluster,
+	Referencia,
+	Nome,
+	Coordenador,
+	Supervisor,
+	DiasUteisMes,
+	MetaCaixa,
+	MetaRegularizacao,
+	IcmCaixa,
+	IcmRegularizacao;
 
 Set @LinhasOrigem = @@RowCount;
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
+
+Begin Transaction;
+
+--- | Substitui os dias da janela
+
+Delete a
+From itau.QuartilDia360 a
+Where
+    Year(Data) = Year(@DataIni) 
+	and Month(Data) >= Month(@DataIni);
 
 --- | Tabela fisica
 
@@ -433,49 +476,69 @@ From
 	#QuartilDia360;
 
 Set @LinhasInseridas = @@Rowcount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
-Set @DataHoraFim = Getdate();
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.[log].ProcControles
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
+
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case
+                                when @DataFim > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataFim)
+                                else UltimaDataAtualizacao
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaDestino = 'itau.QuartilDia360',
+    @NomeTabelaOrigem = 'itau.Base360',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
-    @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasAtualizadas = @LinhasAtualizadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

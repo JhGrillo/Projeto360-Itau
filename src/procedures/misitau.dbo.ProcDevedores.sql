@@ -1,9 +1,20 @@
-Create or Alter Procedure dbo.ProcDevedores as 
+/****** Object:  StoredProcedure [dbo].[ProcDevedores]    Script Date: 14/12/2026 15:01:44 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER  Procedure [dbo].[ProcDevedores] 
+    @DataReprocessamento datetime2(3) = null  /* opcional: força releitura a partir desta data */
+as 
+
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcDevedores
+    Origem: cob.Devedores
+    Destino: dbo.Devedores
+    Estratégia: Incremental: novos por chave (> UltimoId) + alterados por DataAtualizacao (>= watermark - margem), upsert
     DataCriação: 23/07/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização: 02/10/2026
@@ -20,34 +31,59 @@ Create or Alter Procedure dbo.ProcDevedores as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcDevedores',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Devedores',
         @Etapa varchar(100) = 'Inicio',
-        @IdDevedor int,
-        @UltimaAtualizacao datetime,
         @IdExecucao int,
-        @MediaUltimasExecucoes int,
-        @MediaVolumetria int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @UltimoId bigint,
+        @NovoUltimoId bigint,
+        @IdOrfaoMin bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @DataInicioCarga date,
+        @DiasReprocessamento smallint,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
-
 /* Inicia o controle de logs */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Leitura do controle de carga
+
+Set @Etapa = 'Leitura do controle de carga';
+
+Select
+    @UltimoId = Isnull(UltimoId, 0),
+    @UltimaData = Coalesce(@DataReprocessamento, Dateadd(minute, -MargemMinutos, UltimaDataAtualizacao), DataInicioCarga),
+    @DataInicioCarga = DataInicioCarga,
+    @DiasReprocessamento = DiasReprocessamento
+From etl.ControleCarga
+Where
+    NomeTabela = @NomeTabela;
+
+If @@Rowcount = 0
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Destino vazio (primeira carga, truncate manual ou expurgo) => recomeça do zero */
+If Not exists (Select 1 From dbo.Devedores)
+Begin
+    Set @UltimoId = 0;
+    Set @UltimaData = Coalesce(@DataReprocessamento, @DataInicioCarga);
+End;
 
 ------------------------------> Criacao de tabelas temporarias
 
@@ -60,127 +96,127 @@ Create table #Devedores (
     IdDevedor int,
     IdOrigem tinyint,
     CnpjCpf char(14),
-    RG char(9),
     RazaoSocialNome varchar(128),
     DataInclusao datetime,
-    IdUsuarioInclusao int,
     DataAtualizacao datetime,
-    IdUsuarioAtualizacao int,
-    DataExclusao datetime,
-    IdUsuarioExclusao int,
-    IdUltimoEnriquecimento int,
-    Apelido varchar(64),
-    ValidoDe datetime,
-    ValidoAte datetime
 );
 
 ------------------------------> Carga das tabelas temporarias
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere novos devedores na tabela
-
-Set @IdDevedor = (Select Max(IdDevedor) From misitau.dbo.Devedores With(nolock));
-Set @UltimaAtualizacao = (Select 
-                            Case
-                                when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day,-2,Convert(date,DataHoraInicio)))
-                                else Max(Convert(date,DataHoraInicio - 1))
-                            end
-                          From misitau.[log].ControleExecucoes
-                          Where
-                            NomeProcedure = 'ProcDevedores'
-                            and StatusExecucao = 'Concluida');
-Insert into #Devedores (
-                        IdDevedor,
-                        IdOrigem,
-                        CnpjCpf,
-                        RG,
-                        RazaoSocialNome,
-                        DataInclusao,
-                        IdUsuarioInclusao,
-                        DataAtualizacao,
-                        IdUsuarioAtualizacao,
-                        DataExclusao,
-                        IdUsuarioExclusao,
-                        IdUltimoEnriquecimento,
-                        Apelido,
-                        ValidoDe,
-                        ValidoAte
-                        )
+--- | Registros novos (chave maior que a última carregada)
+Insert into #Devedores With(Tablock) (
+                                      IdDevedor,
+                                      IdOrigem,
+                                      CnpjCpf,
+                                      RazaoSocialNome,
+                                      DataInclusao,
+                                      DataAtualizacao
+                                    )
 Select
-    IdDevedor,
-    IdOrigem,
-    CnpjCpf,
-    RG,
-    RazaoSocialNome,
-    DataInclusao,
-    IdUsuarioInclusao,
-    DataAtualizacao,
-    IdUsuarioAtualizacao,
-    DataExclusao,
-    IdUsuarioExclusao,
-    IdUltimoEnriquecimento,
-    Apelido,
-    ValidoDe,
-    ValidoAte
+    a.IdDevedor,
+    a.IdOrigem,
+    a.CnpjCpf,
+    a.RazaoSocialNome,
+    a.DataInclusao,
+    a.DataAtualizacao
 From misitau.cob.Devedores a
 Where
-    (IdDevedor >= @IdDevedor
-    or DataAtualizacao >= @UltimaAtualizacao)
-    and Not exists (Select 1
-                    From misitau.dbo.Devedores b With(nolock)
-                    Where
-                        a.IdDevedor = b.IdDevedor
-                        and Isnull(a.DataAtualizacao,'1900-01-01') = Isnull(b.DataAtualizacao,'1900-01-01'));
+    a.IdDevedor > @UltimoId;
 
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem += @@Rowcount;
+
+If @UltimaData is not null
+Begin
+
+    --- | Registros já carregados que foram alterados na origem
+    Insert into #Devedores With(Tablock) (
+                                        IdDevedor,
+                                        IdOrigem,
+                                        CnpjCpf,
+                                        RazaoSocialNome,
+                                        DataInclusao,
+                                        DataAtualizacao
+                                    )
+    Select
+        a.IdDevedor,
+        a.IdOrigem,
+        a.CnpjCpf,
+        a.RazaoSocialNome,
+        a.DataInclusao,
+        a.DataAtualizacao
+    From cob.Devedores a
+    Where
+        a.DataAtualizacao >= @UltimaData
+        and a.IdDevedor <= @UltimoId;
+
+    Set @LinhasOrigem += @@Rowcount;
+
+End;
 
 ------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxDevedor on #Devedores (IdDevedor);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgDevedores on #Devedores (IdDevedor);
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Select 
+    @NovoUltimoId = Max(IdDevedor) 
+From #Devedores;
+
+If @IdOrfaoMin is not null and @IdOrfaoMin - 1 < Isnull(@NovoUltimoId, @IdOrfaoMin)
+    Set @NovoUltimoId = @IdOrfaoMin - 1;
+
+Select 
+    @NovaUltimaData = Max(DataAtualizacao)
+From #Devedores
+Where
+    DataAtualizacao <= Dateadd(day, 1, @Agora); /* ignora datas futuras inválidas */
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
+
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.IdOrigem = s.IdOrigem,
+    d.CnpjCpf = s.CnpjCpf,
+    d.RazaoSocialNome = s.RazaoSocialNome,
+    d.DataInclusao = s.DataInclusao,
+    d.DataAtualizacao = s.DataAtualizacao
+From dbo.Devedores d
+Inner join #Devedores s on s.IdDevedor = d.IdDevedor
+Where
+    Exists (Select s.IdOrigem, s.CnpjCpf, s.RazaoSocialNome, s.DataInclusao, s.DataAtualizacao
+            Except
+            Select d.IdOrigem, d.CnpjCpf, d.RazaoSocialNome, d.DataInclusao, d.DataAtualizacao);
+
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere registros novos
 
 Insert into misitau.dbo.Devedores(
-                              IdDevedor,
-                              IdOrigem,
-                              CnpjCpf,
-                              RG,
-                              RazaoSocialNome,
-                              DataInclusao,
-                              IdUsuarioInclusao,
-                              DataAtualizacao,
-                              IdUsuarioAtualizacao,
-                              DataExclusao,
-                              IdUsuarioExclusao,
-                              IdUltimoEnriquecimento,
-                              Apelido,
-                              ValidoDe,
-                              ValidoAte
-                              )
+                                  IdDevedor,
+                                  IdOrigem,
+                                  CnpjCpf,
+                                  RazaoSocialNome,
+                                  DataInclusao,
+                                  DataAtualizacao
+                                 )
 Select distinct
     IdDevedor,
     IdOrigem,
     CnpjCpf,
-    RG,
     RazaoSocialNome,
     DataInclusao,
-    IdUsuarioInclusao,
-    DataAtualizacao,
-    IdUsuarioAtualizacao,
-    DataExclusao,
-    IdUsuarioExclusao,
-    IdUltimoEnriquecimento,
-    Apelido,
-    ValidoDe,
-    ValidoAte
+    DataAtualizacao
 From #Devedores a With(nolock)
 Where
  Not exists (Select 1
@@ -190,100 +226,72 @@ Where
 
 Set @LinhasInseridas = @@RowCount;
 
-------------------------------> Atualizacao de dados
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
 
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
-
-Update a
-Set a.DataAtualizacao = b.DataAtualizacao,
-    a.IdUsuarioAtualizacao = b.IdUsuarioAtualizacao,
-    a.DataExclusao = b.DataExclusao,
-    a.IdUsuarioExclusao = b.IdUsuarioExclusao,
-    a.IdUltimoEnriquecimento = b.IdUltimoEnriquecimento,
-    a.Apelido = b.Apelido
-From misitau.dbo.Devedores a With(nolock)
-Inner join #Devedores b With(nolock) on a.IdDevedor = b.IdDevedor
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
 Where
-	Isnull(a.DataAtualizacao,'1900-01-01') <> Isnull(b.DataAtualizacao,'1900-01-01');
+    NomeTabela = @NomeTabela;
 
-Set @LinhasAtualizadas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + @LinhasAtualizadas;
+Commit Transaction;
 
-Set @MediaUltimasExecucoes = (Select 
-                                avg (LinhasTotaisDestino)
-                              From (
-                                    Select top 10
-                                        LinhasTotaisDestino
-                                    From misitau.log.ControleVolumes With(nolock)
-                                    Where   
-                                        NomeTabelaDestino = 'dbo.Devedores'
-                                    Order by
-                                        IdControleVolume desc) a);
+------------------------------> Controles de log
 
-Set @MediaVolumetria = (Select
-                            avg (LinhasTotaisDestino)
-                        From (Select
-                                Max(LinhasTotaisDestino) as LinhasTotaisDestino
-                              From
-                                misitau.log.ControleVolumes With(nolock)
-                              Where
-                                NomeTabelaDestino = 'dbo.Devedores'
-                                and DataExecucao >= Convert(Date, Dateadd(Month, -3, Getdate()))
-                              Group by
-                                Convert(date, DataExecucao)) a);
-
-If @LinhasTotaisDestino > @MediaUltimasExecucoes and @LinhasTotaisDestino >= @MediaVolumetria * 0.75
-Begin
-    Update Statistics misitau.dbo.Devedores With Sample 10 Percent;
-End;
-
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
     @NomeTabelaOrigem = 'cob.Devedores',
-    @NomeTabelaDestino = 'dbo.Devedores',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
-
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

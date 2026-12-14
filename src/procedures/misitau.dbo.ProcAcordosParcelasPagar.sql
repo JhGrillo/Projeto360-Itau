@@ -1,4 +1,11 @@
-Create or Alter Procedure dbo.ProcAcordosParcelasPagar as 
+/****** Object:  StoredProcedure [dbo].[ProcAcordosParcelasPagar]    Script Date: 14/12/2026 11:56:03 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER Procedure [dbo].[ProcAcordosParcelasPagar] 
+     @DataReprocessamento datetime2(3) = null  /* opcional: força releitura a partir desta data */
+as 
 
 ------------------------------> Descrição da procedure
 
@@ -19,54 +26,65 @@ Create or Alter Procedure dbo.ProcAcordosParcelasPagar as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcAcordosParcelasPagar',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.AcordosParcelasPagar',
         @Etapa varchar(100) = 'Inicio',
-        @UltimaAtualizacao datetime,
-		@DataPagamento datetime,
-        @SQLAcordosParcelasPagar nvarchar(max),
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @UltimoId bigint,
+        @NovoUltimoId bigint,
+        @IdOrfaoMin bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @DataInicioCarga date,
+        @DiasReprocessamento smallint,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
-
 /* Inicia o controle de logs */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Leitura do controle de carga
+
+Set @Etapa = 'Leitura do controle de carga';
+
+Select
+    @UltimoId = Isnull(UltimoId, 0),
+    @UltimaData = Coalesce(@DataReprocessamento, Dateadd(minute, -MargemMinutos, UltimaDataAtualizacao), DataInicioCarga),
+    @DataInicioCarga = DataInicioCarga,
+    @DiasReprocessamento = DiasReprocessamento
+From etl.ControleCarga
+Where
+    NomeTabela = @NomeTabela;
+
+If @@Rowcount = 0
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Destino vazio (primeira carga, truncate manual ou expurgo) => recomeça do zero */
+If Not exists (Select 1 From dbo.AcordosParcelasPagar)
+Begin
+    Set @UltimoId = 0;
+    Set @UltimaData = Coalesce(@DataReprocessamento, @DataInicioCarga);
+End;
 
 ------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Origem
-
-If Object_id('Tempdb..#DadosOrigem') Is not null Drop table #DadosOrigem;
-Create table #DadosOrigem (
-    IdAcordoParcelaPagar int,
-    IdAcordo int,
-    NumeroParcela tinyint,
-    DataVencimento date,
-    Valor money,
-    DataPagamento date,
-    ValorPago money
-);
-
---- | Acordos parcelas pagar
-
-If Object_id('Tempdb..#AcordosParcelasPagar') Is not null Drop table #AcordosParcelasPagar;
+Drop table if exists #AcordosParcelasPagar;
 Create table #AcordosParcelasPagar (
     IdAcordoParcelaPagar int,
     IdAcordo int,
@@ -81,204 +99,185 @@ Create table #AcordosParcelasPagar (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere novos acordos na tabela de origem
+/* Cópia do dia: só os acordos que estão em dbo.Acordos (carregada antes, na mesma execução).
+   Relê todas as linhas desses acordos a cada ciclo; o upsert só grava o que mudou. */
+Drop table if exists #IdsAcordos;
+Create table #IdsAcordos (IdAcordo int not null);
 
-Set @UltimaAtualizacao = (Select 
-							Case
-								when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day,+1,Convert(date,DataHoraInicio)))
-								else Max(Convert(date,DataHoraInicio))
-							end
-						  From misitau.[log].ControleExecucoes a
-						  Inner join (Select
-										Max(IdExecucao) as IdExecucao
-									  From misitau.log.ControleExecucoes
-									  Where
-										NomeProcedure = 'ProcAcordos'
-										and StatusExecucao = 'Concluida') b on a.IdExecucao < b.IdExecucao
-										
-                          Where
-							NomeProcedure = 'ProcAcordos'
-							and StatusExecucao = 'Concluida');
+Insert into #IdsAcordos With(Tablock) (IdAcordo)
+Select Distinct
+    a.IdAcordo
+From dbo.Acordos a;
 
-Set @DataPagamento = Case
-						when Datepart(dw,@UltimaAtualizacao) = 2 then Convert(date,Dateadd(day,-3,@UltimaAtualizacao))
-						else Convert(date,Dateadd(day,-1,@UltimaAtualizacao))
-					 end;
+Create unique clustered index CxIdsAcordos on #IdsAcordos (IdAcordo);
 
-With AcordosCTE as (
-	Select
-		IdAcordo
-	From misitau.cob.Acordos b
-	Where
-		DataInclusao >= @UltimaAtualizacao
-		or DataCancelamento >= @UltimaAtualizacao
-		or DataAprovacaoProposta >= @UltimaAtualizacao
-) 
-
-Insert into #DadosOrigem (
-					IdAcordoParcelaPagar,
-                    IdAcordo,
-                    NumeroParcela,
-                    DataVencimento,
-                    Valor,
-                    DataPagamento,
-                    ValorPago
-				)
+--- | Linhas dos acordos do dia
+Insert into #AcordosParcelasPagar With(Tablock) (
+                                                IdAcordoParcelaPagar,
+                                                IdAcordo,
+                                                NumeroParcela,
+                                                DataVencimento,
+                                                Valor,
+                                                DataPagamento,
+                                                ValorPago
+                                               )
 Select
-	IdAcordoParcelaPagar,
-    IdAcordo,
-    NumeroParcela,
-    DataVencimento,
-    Valor,
-    DataPagamento,
-    ValorPago
-From misitau.cob.AcordosParcelasPagar a
+    a.IdAcordoParcelaPagar,
+    a.IdAcordo,
+    a.NumeroParcela,
+    a.DataVencimento,
+    a.Valor,
+    a.DataPagamento,
+    a.ValorPago
+From cob.AcordosParcelasPagar a
 Where
-	Exists (Select 1
-			From AcordosCTE b
-			Where
-				a.IdAcordo = b.IdAcordo)
-union all
+    Exists (Select 1 
+            From #IdsAcordos i 
+            Where 
+                i.IdAcordo = a.IdAcordo);
 
-Select
-	IdAcordoParcelaPagar,
-    IdAcordo,
-    NumeroParcela,
-    DataVencimento,
-    Valor,
-    DataPagamento,
-    ValorPago
-From misitau.cob.AcordosParcelasPagar
-Where
-    DataPagamento = @DataPagamento
-    or DataVencimento between @UltimaAtualizacao and Convert(date,Dateadd(hour,-3,Getdate()));
-
-/* Cria index clusterizado 
-Obs: Este index é criado fora da etapa de index devido a necessidade de performance no comparativo abaixo.
-*/
-Create nonclustered Index IxAcordosParcelasPagar on #DadosOrigem (IdAcordo);
- 
---- | Acordos Parcelas Pagar
-
-Insert into #AcordosParcelasPagar (
-								    IdAcordoParcelaPagar,
-                                    IdAcordo,
-                                    NumeroParcela,
-                                    DataVencimento,
-                                    Valor,
-                                    DataPagamento,
-                                    ValorPago
-							    )
-Select
-    IdAcordoParcelaPagar,
-    IdAcordo,
-    NumeroParcela,
-    DataVencimento,
-    Valor,
-    DataPagamento,
-    ValorPago
-From #DadosOrigem a
-Where
-    Not exists (Select 1
-                    From misitau.dbo.AcordosParcelasPagar b With(nolock)
-                    Where
-                        a.IdAcordoParcelaPagar = b.IdAcordoParcelaPagar
-                        and Isnull(a.DataPagamento,'1900-01-01') = Isnull(b.DataPagamento,'1900-01-01'))
-
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem += @@Rowcount;
 
 ------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgAcordosParcelasPagar on #AcordosParcelasPagar (IdAcordoParcelaPagar);
 
-Create nonclustered index IxAcordosParcelasPagar on #AcordosParcelasPagar (IdAcordoParcelaPagar);
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Select 
+    @NovoUltimoId = Max(IdAcordoParcelaPagar) 
+From #AcordosParcelasPagar;
+
+If @IdOrfaoMin is not null and @IdOrfaoMin - 1 < Isnull(@NovoUltimoId, @IdOrfaoMin)
+    Set @NovoUltimoId = @IdOrfaoMin - 1;
+
+Select 
+    @NovaUltimaData = Max(DataPagamento)
+From #AcordosParcelasPagar
+Where
+    DataPagamento <= Dateadd(day, 1, @Agora); /* ignora datas futuras inválidas */
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
 
-Insert into misitau.dbo.AcordosParcelasPagar
-Select distinct
-    IdAcordoParcelaPagar,
-    IdAcordo,
-    NumeroParcela,
-    DataVencimento,
-    Valor,
-    DataPagamento,
-    ValorPago
-From #AcordosParcelasPagar a With(nolock)
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.IdAcordo = s.IdAcordo,
+    d.NumeroParcela = s.NumeroParcela,
+    d.DataVencimento = s.DataVencimento,
+    d.Valor = s.Valor,
+    d.DataPagamento = s.DataPagamento,
+    d.ValorPago = s.ValorPago
+From dbo.AcordosParcelasPagar d
+Inner join #AcordosParcelasPagar s on s.IdAcordoParcelaPagar = d.IdAcordoParcelaPagar
 Where
-    Not exists (Select 1
-                From misitau.dbo.AcordosParcelasPagar b With(nolock)
-                Where
-                    a.IdAcordoParcelaPagar = b.IdAcordoParcelaPagar);
+    Exists (Select s.IdAcordo, s.NumeroParcela, s.DataVencimento, s.Valor, s.DataPagamento, s.ValorPago
+            Except
+            Select d.IdAcordo, d.NumeroParcela, d.DataVencimento, d.Valor, d.DataPagamento, d.ValorPago);
 
-Set @LinhasInseridas = @@RowCount;
+Set @LinhasAtualizadas = @@Rowcount;
 
-------------------------------> Atualizacao de dados
+--- | Insere registros novos
 
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
-
-Update a
-Set a.DataPagamento = b.DataPagamento,
-    a.ValorPago = b.ValorPago
-From misitau.dbo.AcordosParcelasPagar a with(nolock)
-Inner join #AcordosParcelasPagar b With(nolock) on a.IdAcordoParcelaPagar = b.IdAcordoParcelaPagar
+Insert into dbo.AcordosParcelasPagar (
+                                        IdAcordoParcelaPagar,
+                                        IdAcordo,
+                                        NumeroParcela,
+                                        DataVencimento,
+                                        Valor,
+                                        DataPagamento,
+                                        ValorPago
+                                    )
+Select
+    s.IdAcordoParcelaPagar,
+    s.IdAcordo,
+    s.NumeroParcela,
+    s.DataVencimento,
+    s.Valor,
+    s.DataPagamento,
+    s.ValorPago
+From #AcordosParcelasPagar s
 Where
-    b.DataPagamento is not null
-    and a.DataPagamento is null;
+    Not exists (Select 1 
+                From dbo.AcordosParcelasPagar d 
+                Where 
+                    d.IdAcordoParcelaPagar = s.IdAcordoParcelaPagar);
 
-Set @LinhasAtualizadas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + @LinhasAtualizadas;
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+Set @LinhasInseridas = @@Rowcount;
+
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
+
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
     @NomeTabelaOrigem = 'cob.AcordosParcelasPagar',
-    @NomeTabelaDestino = 'dbo.AcordosParcelasPagar',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;
