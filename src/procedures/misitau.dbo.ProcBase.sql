@@ -1,10 +1,24 @@
-Create or Alter Procedure [dbo].[ProcBase] as 
+/****** Object:  StoredProcedure [dbo].[ProcBase]    Script Date: 14/12/2026 11:57:18 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER Procedure [dbo].[ProcBase] 
+   @HoraInicio time(0) = '07:30'  /* antes desse horário a procedure não monta a base do dia */ 
+as 
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcBase
+    Origem: dbo.Parcelas, dbo.Titulos, dbo.Carteiras, dbo.Produtos, dbo.Devedores, dbo.TitulosInformacoesComplementares
+    Destino: dbo.Base
+    Estratégia: Cópia do dia (CargaDoDia = 1) com sincronização. A partir de @HoraInicio monta a base de contratos com parcela
+                aberta; nas cargas seguintes atualiza o que mudou, inclui os títulos novos e marca como retirado (Retirado = 1,
+                DataRetirada) os que entraram na base e não têm mais parcela aberta. Não apaga: a retirada fica registrada.
+                Um título retirado que voltar a ter parcela aberta volta para Retirado = 0.
+                Expurgo no final do dia (etl.TabelasExpurgo); no outro dia o fluxo recomeça.
     DataCriação: 04/08/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização: 20/10/2026
@@ -27,31 +41,48 @@ Create or Alter Procedure [dbo].[ProcBase] as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcBase',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Base',
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-        @MediaUltimasExecucoes int,
-        @MediaVolumetria int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @Data date,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasRetiradas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
+Set @Data = Convert(date, @Agora);
+
+/* Antes do horário de início não faz nada (nem registra execução): o job continua tentando a cada ciclo */
+If Convert(time(0), @Agora) < @HoraInicio
+    Return;
+
 /* Inicia o controle de logs */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Validacao
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Sem parcela aberta em dbo.Parcelas (expurgo ainda não recarregado ou falha na carga): não sincroniza,
+   para não marcar a base inteira como retirada */
+If not exists (Select 1 From dbo.Parcelas Where IdSituacaoParcela = 'A')
+    Throw 50005, 'Nenhuma parcela aberta em dbo.Parcelas: carga da base adiada.', 1;
 
 ------------------------------> Criacao das tabelas temporarias
 
@@ -61,7 +92,7 @@ Set @Etapa = 'Criacao das tabelas temporarias';
 
 If Object_id('Tempdb..#Parcelas') Is not null Drop table #Parcelas;
 Create table #Parcelas (
-    IdTitulo int constraint PkPacelas primary key,
+    IdTitulo int constraint PkParcelasTeste primary key,
     NumeroParcela int,
     ValorPrincipal money,
     Risco money,
@@ -75,7 +106,7 @@ Create table #Parcelas (
 
 If Object_id('Tempdb..#Titulos') Is not null Drop table #Titulos;
 Create table #Titulos (
-    IdTitulo int constraint PkTitulos primary key,
+    IdTitulo int constraint PkTitulosIndex primary key,
     NumeroContrato varchar(32),
     IdDevedor int,
     IdCarteira smallint,
@@ -91,14 +122,14 @@ Create table #Titulos (
 
 If Object_id('Tempdb..#DevedoresTitulos') Is not null Drop table #DevedoresTitulos;
 Create table #DevedoresTitulos (
-    IdDevedor int constraint PkDevedoresTitulo primary key
+    IdDevedor int constraint PkDevedoresTituloIndex primary key
 );
 
 --- | Devedores
 
 If Object_id('Tempdb..#Devedores') Is not null Drop table #Devedores;
 Create table #Devedores (
-    IdDevedor int constraint PkDevedores primary key,
+    IdDevedor int constraint PkDevedoresIndex primary key,
     CnpjCpf varchar(14),
     RazaoSocialNome varchar(128)
 );
@@ -107,7 +138,7 @@ Create table #Devedores (
 
 If Object_id('Tempdb..#Carteiras') Is not null Drop table #Carteiras;
 Create table #Carteiras (
-    IdCarteira smallint constraint PkCarteira primary key,
+    IdCarteira smallint constraint PkCarteiraIndex primary key,
     CodigoReferencia smallint,
     Carteira varchar(64)
 );
@@ -116,7 +147,7 @@ Create table #Carteiras (
 
 If Object_id('Tempdb..#Produtos') Is not null Drop table #Produtos;
 Create table #Produtos (
-    IdProduto smallint constraint PkProdutos primary key,
+    IdProduto smallint constraint PkProdutosIndex primary key,
     Produto varchar(64)
 );
 
@@ -124,7 +155,7 @@ Create table #Produtos (
 
 If Object_id('Tempdb..#Escob') Is not null Drop table #Escob;
 Create table #Escob (
-    IdTitulo int constraint PkEscob primary key,
+    IdTitulo int constraint PkEscobIndex primary key,
     Cluster varchar(4)
 );
 
@@ -132,7 +163,7 @@ Create table #Escob (
 
 If Object_id('Tempdb..#Propensao') Is not null Drop table #Propensao;
 Create table #Propensao (
-    IdTitulo int constraint PkPropensao primary key,
+    IdTitulo int constraint PkPropensaoIndex primary key,
     Cluster varchar(4)
 );
  
@@ -166,27 +197,27 @@ Set @Etapa = 'Carga das tabelas temporarias';
 
 --- | Parcelas
 
-Insert into #Parcelas (
-                      IdTitulo,
-                      NumeroParcela,
-                      ValorPrincipal,
-                      Risco,
-                      SaldoVencido,
-                      DataVencimento,
-                      DataInclusao,
-                      DataReabertura
-                    )
+Insert into #Parcelas With(Tablock) (
+                                      IdTitulo,
+                                      NumeroParcela,
+                                      ValorPrincipal,
+                                      Risco,
+                                      SaldoVencido,
+                                      DataVencimento,
+                                      DataInclusao,
+                                      DataReabertura
+                                    )
 Select
 	a.IdTitulo,
 	Min(a.NumeroParcela) as NumeroParcela,
 	Min(a.ValorPrincipal) as ValorPrincipal,
 	Sum(a.ValorPrincipal) as Risco,
-	Sum(Case when a.DataVencimento < Convert(date,Convert(date,Dateadd(hour,-3,Getdate()))) then a.ValorPrincipal end) as SaldoVencido,
+	Sum(Case when a.DataVencimento < @Data then Coalesce(a.ValorPrincipal,0) end) as SaldoVencido,
 	Min(a.DataVencimento) as DataVencimento,
 	Max(a.DataInclusao) as DataInclusao,
     Max(b.DataReabertura) as DataReabertura
-From misitau.dbo.Parcelas a With(nolock)
-Left join misitau.dbo.ParcelasInformacoesComplementares b With(nolock) on a.IdParcela = b.IdParcela
+From misitau.dbo.Parcelas a 
+Left join misitau.dbo.ParcelasInformacoesComplementares b on a.IdParcela = b.IdParcela
 Where
 	a.IdSituacaoParcela = 'A'
 Group by
@@ -196,18 +227,18 @@ Set @LinhasOrigem = @@RowCount;
 
 --- | Titulos
 
-Insert into #Titulos (
-                     IdTitulo,
-                     NumeroContrato,
-                     IdDevedor,
-                     IdCarteira,
-                     IdProduto,
-                     Plano,
-                     ValorContratoAtualizado,
-                     AreaNegocio,
-                     CodigoClusterScore,
-					 NomeProduto
-                    )
+Insert into #Titulos With(Tablock) (
+                                     IdTitulo,
+                                     NumeroContrato,
+                                     IdDevedor,
+                                     IdCarteira,
+                                     IdProduto,
+                                     Plano,
+                                     ValorContratoAtualizado,
+                                     AreaNegocio,
+                                     CodigoClusterScore,
+					                 NomeProduto
+                                    )
 Select
 	a.IdTitulo,
     a.NumeroContrato,
@@ -219,103 +250,103 @@ Select
     b.AreaNegocio,
     b.CodigoClusterScore,
 	b.NomeProduto
-From misitau.dbo.Titulos a With(nolock)
-Left join misitau.dbo.TitulosInformacoesComplementares b With(nolock) on a.IdTitulo = b.IdTitulo
+From misitau.dbo.Titulos a
+Left join misitau.dbo.TitulosInformacoesComplementares b on a.IdTitulo = b.IdTitulo
 Inner join #Parcelas c on a.IdTitulo = c.IdTitulo;
 
 --- | Devedores titulos
 
-Insert into #DevedoresTitulos (
-                                IdDevedor
-                               )
+Insert into #DevedoresTitulos With(Tablock)(
+                                            IdDevedor
+                                           )
 Select distinct
     IdDevedor
 From #Titulos;
 
 --- | Devedores
 
-Insert into #Devedores (
-                        IdDevedor,
-                        CnpjCpf,
-                        RazaoSocialNome
-                    )
+Insert into #Devedores With(Tablock)(
+                                    IdDevedor,
+                                    CnpjCpf,
+                                    RazaoSocialNome
+                                    )
 Select
     a.IdDevedor,
     CnpjCpf,
     RazaoSocialNome
-From misitau.dbo.Devedores a With(nolock)
+From misitau.dbo.Devedores a
 Inner join #DevedoresTitulos b on a.IdDevedor = b.IdDevedor;
 
 --- | Carteiras
 
-Insert into #Carteiras (
-                       IdCarteira,
-                       CodigoReferencia,
-                       Carteira
-                       )
+Insert into #Carteiras With(Tablock) (
+                                       IdCarteira,
+                                       CodigoReferencia,
+                                       Carteira
+                                      )
 Select
     IdCarteira,
     CodigoReferencia,
     Carteira
-From misitau.dbo.Carteiras With(nolock);
+From misitau.dbo.Carteiras;
 
 --- | Produtos
 
-Insert into #Produtos (
-                       IdProduto,
-                       Produto
-                    )
+Insert into #Produtos With(Tablock) (
+                                     IdProduto,
+                                     Produto
+                                    )
 Select
     IdProduto,
     Produto
-From misitau.dbo.Produtos With(nolock);
+From misitau.dbo.Produtos;
 
 --- | Escob
 
-Insert into #Escob (
-                    IdTitulo,
-                    Cluster
-                )
+Insert into #Escob With(Tablock)(
+                                IdTitulo,
+                                Cluster
+                                )
 Select
     a.IdTitulo,
     Cluster
-From misitau.dbo.Escob a With(nolock)
+From misitau.dbo.Escob a
 Inner join #Parcelas b on a.IdTitulo = b.IdTitulo;
 
 --- | Propensao
 
-Insert into #Propensao (
-                        IdTitulo,
-                        Cluster
-                    )
+Insert into #Propensao With(Tablock)(
+                                     IdTitulo,
+                                     Cluster
+                                    )
 Select
     a.IdTitulo,
     Cluster
-From misitau.dbo.Propensao a With(nolock)
+From misitau.dbo.Propensao a
 Inner join #Parcelas b on a.IdTitulo = b.IdTitulo;
 
 --- | Extrato
 
-Insert into #Base (
-                CodigoReferencia,
-                Carteira,
-                Produto,
-                Cluster,
-                IdDevedor,
-                CnpjCpf,
-                IdTitulo,
-                NumeroContrato,
-                RazaoSocialNome,
-                Plano,
-                NumeroParcela,
-                DataInclusao,
-                DataVencimento,
-                Risco,
-                SaldoVencido,
-                ValorRegularizacao,
-                AreaNegocio,
-				NomeProduto
-                )
+Insert into #Base With(Tablock) (
+                                 CodigoReferencia,
+                                 Carteira,
+                                 Produto,
+                                 Cluster,
+                                 IdDevedor,
+                                 CnpjCpf,
+                                 IdTitulo,
+                                 NumeroContrato,
+                                 RazaoSocialNome,
+                                 Plano,
+                                 NumeroParcela,
+                                 DataInclusao,
+                                 DataVencimento,
+                                 Risco,
+                                 SaldoVencido,
+                                 ValorRegularizacao,
+                                 AreaNegocio,
+				                 NomeProduto
+                                )
 Select
     d.CodigoReferencia,
     d.Carteira,
@@ -352,32 +383,69 @@ Inner join #Produtos e on b.IdProduto = e.IdProduto
 Left join #Escob esc on a.IdTitulo = esc.IdTitulo
 Left join #Propensao prop on a.IdTitulo = prop.IdTitulo;
 
+------------------------------> Criacao de índices
+
+Set @Etapa = 'Criacao de indices';
+
+/* Clusterizado único na chave: acelera o upsert e acusa título repetido (ex.: duas informações complementares para o mesmo título) */
+Create unique clustered index CxStgBase on #Base (IdTitulo);
+
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
 
-Truncate table misitau.dbo.Base;
+--- | Atualiza o que mudou e reativa título retirado que voltou a ter parcela aberta (Except trata Null corretamente)
+
+Update a
+Set a.CodigoReferencia = b.CodigoReferencia,
+    a.Carteira = b.Carteira,
+    a.Produto = b.Produto,
+    a.Cluster = b.Cluster,
+    a.IdDevedor = b.IdDevedor,
+    a.RazaoSocialNome = b.RazaoSocialNome,
+    a.Plano = b.Plano,
+    a.NumeroParcela = b.NumeroParcela,
+    a.DataInclusao = b.DataInclusao,
+    a.DataVencimento = b.DataVencimento,
+    a.Risco = b.Risco,
+    a.SaldoVencido = b.SaldoVencido,
+    a.ValorRegularizacao = b.ValorRegularizacao,
+    a.AreaNegocio = b.AreaNegocio,
+	a.NomeProduto = b.NomeProduto
+From dbo.Base a
+inner join #Base b on a.IdTitulo = b.IdTitulo
+Where 
+    Exists (Select a.CodigoReferencia, a.Carteira, a.Produto, a.Cluster, a.IdDevedor, a.CnpjCpf, a.IdTitulo, a.NumeroContrato, a.RazaoSocialNome, 
+                   a.Plano, a.NumeroParcela, a.DataInclusao, a.DataVencimento, a.Risco, a.SaldoVencido, a.ValorRegularizacao, a.AreaNegocio, a.NomeProduto
+            Except
+           Select b.CodigoReferencia, b.Carteira, b.Produto, b.Cluster, b.IdDevedor, b.CnpjCpf, b.IdTitulo, b.NumeroContrato, b.RazaoSocialNome, 
+                   b.Plano, b.NumeroParcela, b.DataInclusao, b.DataVencimento, b.Risco, b.SaldoVencido, b.ValorRegularizacao, b.AreaNegocio, b.NomeProduto)
+
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere títulos novos
+
 Insert into misitau.dbo.Base (
-                            CodigoReferencia,
-                            Carteira,
-                            Produto,
-                            Cluster,
-                            IdDevedor,
-                            CnpjCpf,
-                            IdTitulo,
-                            NumeroContrato,
-                            RazaoSocialNome,
-                            Plano,
-                            NumeroParcela,
-                            DataInclusao,
-                            DataVencimento,
-                            Risco,
-                            SaldoVencido,
-                            ValorRegularizacao,
-                            AreaNegocio,
-							NomeProduto
+                              CodigoReferencia,
+                              Carteira,
+                              Produto,
+                              Cluster,
+                              IdDevedor,
+                              CnpjCpf,
+                              IdTitulo,
+                              NumeroContrato,
+                              RazaoSocialNome,
+                              Plano,
+                              NumeroParcela,
+                              DataInclusao,
+                              DataVencimento,
+                              Risco,
+                              SaldoVencido,
+                              ValorRegularizacao,
+                              AreaNegocio,
+							  NomeProduto
                             )
 Select
     CodigoReferencia,
@@ -398,83 +466,101 @@ Select
     ValorRegularizacao,
     AreaNegocio,
 	NomeProduto
-From #Base a;
+From #Base a
+Where 
+    Not Exists (Select 1
+                From dbo.Base b
+                Where 
+                    a.IdTitulo = b.IdTitulo);
 
-Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
+Set @LinhasInseridas = @@Rowcount;
 
-Set @MediaUltimasExecucoes = (Select 
-                                avg (LinhasTotaisDestino)
-                              From (Select top 10
-                                        LinhasTotaisDestino
-                                    From misitau.log.ControleVolumes With(nolock)
-                                    Where   
-                                        NomeTabelaDestino = 'dbo.Base'
-                                    Order by
-                                        IdControleVolume desc) a);
+--- | Marca como retirado quem estava na base e não tem mais parcela aberta
 
-Set @MediaVolumetria = (Select
-                    avg (LinhasTotaisDestino)
-                    From (Select
-                            Max(LinhasTotaisDestino) as LinhasTotaisDestino
-                          From
-                            misitau.log.ControleVolumes With(nolock)
-                          Where
-                            NomeTabelaDestino = 'dbo.Base'
-                          Group by
-                            Convert(date, DataExecucao)) a);
+Update d
+Set d.Retirado = 1,
+    d.DataRetirada = @Agora
+From dbo.Base d
+Where
+    d.Retirado = 0
+    and Not exists (Select 1
+                    From #Base s
+                    Where
+                        s.IdTitulo = d.IdTitulo);
 
-If @LinhasTotaisDestino > @MediaUltimasExecucoes and @LinhasTotaisDestino >= @MediaVolumetria * 0.75
-Begin
-    Update Statistics misitau.dbo.Base With Sample 10 Percent;
-End;
+Set @LinhasRetiradas = @@Rowcount;
 
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+--- | Atualiza controle de carga na mesma transação
 
-------------------------------> Atualizacao de dados
+Update etl.ControleCarga
+Set DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
 
-Set @Etapa = 'Atualizacao de dados';
+Commit Transaction;
 
-/* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+------------------------------> Atualizacao de estatisticas
+
+Set @Etapa = 'Atualizacao de estatisticas';
+
+/* Atualiza quando a modificação acumulada passa de 10% das linhas */
+If Exists (Select 1
+           From sys.stats a
+           Cross apply sys.dm_db_stats_properties(a.object_id, a.stats_id) b
+           Where
+               a.object_id = Object_id(@NomeTabela)
+               and b.modification_counter >= b.rows * 0.10)
+    Update statistics dbo.Base With sample 10 percent;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria controles de log (LinhasDescartadas registra os títulos marcados como retirados) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaDestino = 'dbo.Base',
+    @NomeTabelaOrigem = 'dbo.Parcelas',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasRetiradas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

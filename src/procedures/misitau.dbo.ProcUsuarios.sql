@@ -1,10 +1,20 @@
-Create or Alter Procedure dbo.ProcUsuarios as 
+/****** Object:  StoredProcedure [dbo].[ProcUsuarios]    Script Date: 14/12/2026 13:11:22 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [dbo].[ProcUsuarios] 
+    @DataReprocessamento datetime2(3) = null  /* opcional: força releitura a partir desta data */
+as 
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcUsuarios
+    Origem: glo.Usuarios
+    Destino: dbo.Usuarios
+    Estratégia: Incremental: novos por chave (> UltimoId) + alterados por DataAtualizacao (>= watermark - margem), upsert
     DataCriação: 23/07/2026
     Criado por: Leonardo Matheus Talarico
     DataAtualização:
@@ -16,18 +26,24 @@ Create or Alter Procedure dbo.ProcUsuarios as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcUsuarios',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Usuarios',
         @Etapa varchar(100) = 'Inicio',
-        @IdUsuario int,
-        @UltimaAtualizacao datetime,
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @UltimoId bigint,
+        @NovoUltimoId bigint,
+        @IdOrfaoMin bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @DataInicioCarga date,
+        @DiasReprocessamento smallint,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
@@ -37,17 +53,37 @@ Declare @NomeProcedure varchar(128) = 'ProcUsuarios',
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Leitura do controle de carga
+
+Set @Etapa = 'Leitura do controle de carga';
+
+Select
+    @UltimoId = Isnull(UltimoId, 0),
+    @UltimaData = Coalesce(@DataReprocessamento, Dateadd(minute, -MargemMinutos, UltimaDataAtualizacao), DataInicioCarga),
+    @DataInicioCarga = DataInicioCarga,
+    @DiasReprocessamento = DiasReprocessamento
+From etl.ControleCarga
+Where
+    NomeTabela = @NomeTabela;
+
+If @@Rowcount = 0
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Destino vazio (primeira carga, truncate manual ou expurgo) => recomeça do zero */
+If Not exists (Select 1 From dbo.Usuarios)
+Begin
+    Set @UltimoId = 0;
+    Set @UltimaData = Coalesce(@DataReprocessamento, @DataInicioCarga);
+End;
 
 ------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
-
---- | Usuarios
 
 If Object_id('Tempdb..#Usuarios') Is not null Drop table #Usuarios;
 Create table #Usuarios (
@@ -63,145 +99,193 @@ Create table #Usuarios (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere novos usuarios e atualizados
-
-Set @IdUsuario = (Select Max(IdUsuario) From misitau.dbo.Usuarios With(nolock));
-Set @UltimaAtualizacao = (Select 
-                            Case
-                                when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day, -2,Convert(date,DataHoraInicio)))
-                                else Max(Convert(date,DataHoraInicio - 1))
-                            end
-                         From misitau.[log].ControleExecucoes
-                         Where
-                            NomeProcedure = 'ProcUsuarios'
-                            and StatusExecucao = 'Concluida');
-
-Insert into #Usuarios (
-                       IdUsuario,
-                       Nome,
-                       Referencia,
-                       DataAdmissao,
-                       DataDemissao,
-                       DataAtualizacao
-                        )
+--- | Registros novos (chave maior que a última carregada)
+Insert into #Usuarios With(Tablock) (
+                                    IdUsuario,
+                                    Nome,
+                                    Referencia,
+                                    DataAdmissao,
+                                    DataDemissao,
+                                    DataAtualizacao
+                                )
 Select
-    IdUsuario,
-    Nome,
-    Referencia,
-    DataAdmissao,
-    DataDemissao,
-    DataAtualizacao
-From misitau.glo.Usuarios a
+    a.IdUsuario,
+    a.Nome,
+    a.Referencia,
+    a.DataAdmissao,
+    a.DataDemissao,
+    a.DataAtualizacao
+From glo.Usuarios a
 Where
-    (IdUsuario >= @IdUsuario
-    or DataAtualizacao >= @UltimaAtualizacao)
-    and Not exists (Select 1
-                    From misitau.dbo.Usuarios b With(nolock)
-                    Where
-                        a.IdUsuario = b.IdUsuario
-                        and Isnull(a.DataAtualizacao,'1900-01-01') = Isnull(b.DataAtualizacao,'1900-01-01'));
+    a.IdUsuario > @UltimoId;
 
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem += @@Rowcount;
+
+If @UltimaData is not null
+Begin
+
+    --- | Registros já carregados que foram alterados na origem
+    Insert into #Usuarios With(Tablock) (
+                                        IdUsuario,
+                                        Nome,
+                                        Referencia,
+                                        DataAdmissao,
+                                        DataDemissao,
+                                        DataAtualizacao
+                                    )
+    Select
+        a.IdUsuario,
+        a.Nome,
+        a.Referencia,
+        a.DataAdmissao,
+        a.DataDemissao,
+        a.DataAtualizacao
+    From glo.Usuarios a
+    Where
+        a.DataAtualizacao >= @UltimaData
+        and a.IdUsuario <= @UltimoId;
+
+    Set @LinhasOrigem += @@Rowcount;
+
+End;
 
 ------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxUsuarios on #Usuarios (IdUsuario);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgUsuarios on #Usuarios (IdUsuario);
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Select 
+    @NovoUltimoId = Max(IdUsuario) 
+From #Usuarios;
+
+If @IdOrfaoMin is not null and @IdOrfaoMin - 1 < Isnull(@NovoUltimoId, @IdOrfaoMin)
+    Set @NovoUltimoId = @IdOrfaoMin - 1;
+
+Select 
+    @NovaUltimaData = Max(DataAtualizacao)
+From #Usuarios
+Where
+    DataAtualizacao <= Dateadd(day, 1, @Agora); /* ignora datas futuras inválidas */
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
 
-Insert into misitau.dbo.Usuarios (
-                                IdUsuario,
-                                Nome,
-                                Referencia,
-                                DataAdmissao,
-                                DataDemissao,
-                                DataAtualizacao
-                                )
-Select distinct
-    IdUsuario,
-    Nome,
-    Referencia,
-    DataAdmissao,
-    DataDemissao,
-    DataAtualizacao
-From #Usuarios a With(nolock)
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.Nome = s.Nome,
+    d.Referencia = s.Referencia,
+    d.DataAdmissao = s.DataAdmissao,
+    d.DataDemissao = s.DataDemissao,
+    d.DataAtualizacao = s.DataAtualizacao
+From dbo.Usuarios d
+Inner join #Usuarios s on s.IdUsuario = d.IdUsuario
 Where
- Not exists (Select 1
-            From misitau.dbo.Usuarios b With(nolock)
-            Where
-                a.IdUsuario = b.IdUsuario);
+    Exists (Select s.Nome, s.Referencia, s.DataAdmissao, s.DataDemissao, s.DataAtualizacao
+            Except
+            Select d.Nome, d.Referencia, d.DataAdmissao, d.DataDemissao, d.DataAtualizacao);
 
-Set @LinhasInseridas = @@RowCount;
+Set @LinhasAtualizadas = @@Rowcount;
 
-------------------------------> Atualizacao de dados
+--- | Insere registros novos
 
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
-
-Update a
-Set a.Nome = b.Nome,
-    a.Referencia = b.Referencia,
-    a.DataAdmissao = b.DataAdmissao,
-    a.DataDemissao = b.DataDemissao,
-    a.DataAtualizacao = b.DataAtualizacao
-From misitau.dbo.Usuarios a With(nolock)
-Inner join #Usuarios b With(nolock) on a.IdUsuario = b.IdUsuario
+Insert into dbo.Usuarios (
+                            IdUsuario,
+                            Nome,
+                            Referencia,
+                            DataAdmissao,
+                            DataDemissao,
+                            DataAtualizacao
+                        )
+Select
+    s.IdUsuario,
+    s.Nome,
+    s.Referencia,
+    s.DataAdmissao,
+    s.DataDemissao,
+    s.DataAtualizacao
+From #Usuarios s
 Where
-	Isnull(a.DataAtualizacao,'1900-01-01') <> Isnull(b.DataAtualizacao,'1900-01-01');
+    Not exists (Select 1 
+                From dbo.Usuarios d 
+                Where 
+                    d.IdUsuario = s.IdUsuario);
 
-Set @LinhasAtualizadas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + @LinhasAtualizadas;
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+Set @LinhasInseridas = @@Rowcount;
+
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
+
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
     @NomeTabelaOrigem = 'glo.Usuarios',
-    @NomeTabelaDestino = 'dbo.Usuarios',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

@@ -7,5 +7,6 @@ Create table misitau.log.ControleVolumes (
 	LinhasInseridas int,
 	LinhasAtualizadas int,
 	LinhasTotaisDestino int,
-	DataExecucao datetime
+	DataExecucao datetime,
+	LinhasDescartadas int
 );

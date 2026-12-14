@@ -1,10 +1,18 @@
-Create or Alter procedure dbo.ProcStatusAcordos as
+/****** Object:  StoredProcedure [dbo].[ProcStatusAcordos]    Script Date: 14/12/2026 13:09:01 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER procedure [dbo].[ProcStatusAcordos] as
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcStatusAcordos
+    Origem: glo.StatusAcordos
+    Destino: dbo.StatusAcordos
+    Estratégia: Completa (tabela de domínio pequena): lê toda a origem e faz upsert por chave
     DataCriação: 13/08/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização:
@@ -15,18 +23,18 @@ Create or Alter procedure dbo.ProcStatusAcordos as
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
-Set nocount on;
+Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcStatusAcordos',
+Declare
+        @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.StatusAcordos',
         @Etapa varchar(100) = 'Inicio',
-        @IdStatusAcordo int,
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
@@ -34,22 +42,19 @@ Declare @NomeProcedure varchar(128) = 'ProcStatusAcordos',
 /* Inicia o controle de logs */
 Exec misitau.[log].ProcControles
      @TipoLog = 'Execucao',
-     @NomeProcedure = @NomeProcedure,
-     @DataHoraInicio = @DataHoraInicio,
-     @StatusExecucao = 'Executando',
-     @IdExecucao = @IdExecucao OUTPUT
+    @NomeProcedure = @NomeProcedure,
+    @StatusExecucao = 'Executando',
+    @IdExecucao = @IdExecucao Output;
 
 Begin try
 
-------------------------------> Criacao das tabelas temporarias
+------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Status acordos 
-
-If Object_id('Tempdb..#StatusAcordos') Is not null Drop table #StatusAcordos;
+Drop table if exists #StatusAcordos;
 Create table #StatusAcordos (
-    IdStatusAcordo int,
+    IdStatusAcordo tinyint,
     StatusAcordo varchar(64)
 );
 
@@ -57,93 +62,118 @@ Create table #StatusAcordos (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
-Set @IdStatusAcordo = (Select Max(IdStatusAcordo) From misitau.dbo.StatusAcordos With(nolock));
-
-Insert into #StatusAcordos (
-                       IdStatusAcordo,
-					   StatusAcordo
-                       )
+--- | Tabela de domínio: leitura completa (volume pequeno, pega também alterações de descrição)
+Insert into #StatusAcordos With(Tablock) (
+                                            IdStatusAcordo,
+                                            StatusAcordo
+                                        )
 Select
-    IdStatusAcordo,
-	StatusAcordo
-From misitau.cob.StatusAcordos
+    a.IdStatusAcordo,
+    a.StatusAcordo
+From cob.StatusAcordos a
 Where
-    IdStatusAcordo > isnull(@IdStatusAcordo, 0);
+    1 = 1;
 
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem = @@Rowcount;
 
-------------------------------> Criacao de indices
-
-Set @Etapa = 'Criacao de indices';
-
-/* Cria index não clusterizado */
-Create nonclustered index IxStatusAcordos on #StatusAcordos (IdStatusAcordo);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgStatusAcordos on #StatusAcordos (IdStatusAcordo);
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
 
-Insert into misitau.dbo.StatusAcordos (
-                                   IdStatusAcordo,
-                                   StatusAcordo
-                                   )
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.StatusAcordo = s.StatusAcordo
+From dbo.StatusAcordos d
+Inner join #StatusAcordos s on s.IdStatusAcordo = d.IdStatusAcordo
+Where
+    Exists (Select s.StatusAcordo
+            Except
+            Select d.StatusAcordo);
+
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere registros novos
+
+Insert into dbo.StatusAcordos (
+                        IdStatusAcordo,
+                        StatusAcordo
+                    )
 Select
-    IdStatusAcordo,
-    StatusAcordo
-From #StatusAcordos a With(nolock)
+    s.IdStatusAcordo,
+    s.StatusAcordo
+From #StatusAcordos s
 Where
     Not exists (Select 1
-                From misitau.dbo.StatusAcordos b With(nolock)
+                From dbo.StatusAcordos d
                 Where
-                    a.IdStatusAcordo = b.IdStatusAcordo);
+                    d.IdStatusAcordo = s.IdStatusAcordo);
 
-Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+Set @LinhasInseridas = @@Rowcount;
+
+--- | Atualiza controle de carga na mesma transação
+
+Update etl.ControleCarga
+Set DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
-     @TipoLog = 'Volumetria',
-     @IdExecucao = @IdExecucao,
-     @NomeTabelaOrigem = 'cob.StatusAcordos',
-     @NomeTabelaDestino = 'dbo.StatusAcordos',
-     @LinhasOrigem = @LinhasOrigem,
-     @LinhasInseridas = @LinhasInseridas,
-     @LinhasAtualizadas = @LinhasAtualizadas,
-     @LinhasTotaisDestino = @LinhasTotaisDestino;
+Exec log.ProcControles
+    @TipoLog = 'Volumetria',
+    @IdExecucao = @IdExecucao,
+    @NomeTabelaOrigem = 'glo.StatusAcordos',
+    @NomeTabelaDestino = @NomeTabela,
+    @LinhasOrigem = @LinhasOrigem,
+    @LinhasInseridas = @LinhasInseridas,
+    @LinhasAtualizadas = @LinhasAtualizadas,
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
-     @TipoLog = 'Atualizacao',
-     @IdExecucao = @IdExecucao,
-     @DataHoraFim = @DataHoraFim,
-     @StatusExecucao = 'Concluida';
+Exec log.ProcControles
+    @TipoLog = 'Atualizacao',
+    @IdExecucao = @IdExecucao,
+    @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-     @TipoLog = 'Atualizacao',
-     @IdExecucao = @IdExecucao,
-     @DataHoraFim = @DataHoraFim,
-     @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-     @TipoLog = 'Erro',
-     @IdExecucao = @IdExecucao,
-     @NomeProcedure = @NomeProcedure,
-     @MensagemErro = @MensagemErro,
-     @NumeroErro = @NumeroErro,
-     @LinhaErro = @LinhaErro,
-     @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

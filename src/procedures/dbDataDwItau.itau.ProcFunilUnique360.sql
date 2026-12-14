@@ -1,481 +1,798 @@
-
-Create or Alter Procedure itau.ProcFunilUnique360 as 
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcFunilUnique360]    Script Date: 14/12/2026 14:50:55 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER Procedure [itau].[ProcFunilUnique360] 
+	@DataIni date = null,   /* padrão: hoje - etl.Parametros 'DiasReprocessoResumos' (o mês inteiro é recalculado) */
+	@DataFim date = null    /* padrão: hoje */
+as 
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
-    Nome: ProcFunilUnique360
+	Nome: ProcFunilUnique360
+	Origem: itau.FaixaAtrasos360, itau.FaixaValores360, itau.FaixaPlanoPagos360, dw.geral.Calendario (dia útil)
+	Destino: itau.FunilUnique360
+	Estratégia: Janela. Recalcula o(s) mês(es) da janela inteiros, do dia 1 até @DataFim (Delete + Insert na mesma transação).
+				Mês inteiro porque a faixa do contrato no mês (a maior) pode mudar com dias novos.
+				Retenção: etl.TabelasExpurgo (4 meses).
+	Regras: Contrato = IdDevedor + IdTitulo. Em cada dia, quantos contratos já tiveram a etapa desde o dia 1 do mês.
+			Mailing: contrato conta desde o primeiro dia em que esteve no mailing ou foi trabalhado.
+			Faixas do contrato no mês = maior faixa do mês, na ordem das tabelas de faixas (faixa fora delas fica por último).
+			SaldoVencido = maior SaldoVencido do contrato no mês, a partir da entrada (e do dia de cada evento).  [VALIDAR]
+			Valores de acordo/vencimento/pagamento = acumulado dos valores diários.
     DataCriação: 27/08/2026
     Criado por: João Henrique Cavalheiro Grillo
-    DataAtualização: 06/10/2026
-    Atualizado por: Leonardo Matheus Talarico
+    DataAtualização: 08/10/2026
+    Atualizado por: João Henrique Cavalheiro Grillo
 
     Descrição atualização: (Data, Atualizado por, Descrição, git)
-
-	06/10/2026 Leonardo Matheus Talarico: Ao inserir as informações na tabela final do FunilUnique360 os primeiros dias uteis não eram inseridos devido a um erro de lógica, que desconsiderava
-	qualquer data menor ou igual ao dia 01 e com 00:00 horas. Ou seja, o primeiro loop nunca era marcado, pois as datas observadas eram sempre maiores que o seu horário.
-
+	08/10/2026 João Henrique Cavalheiro Grillo:
+	- Campos adicionados, valores de base (Regularizacao e SaldoVencido), valores de acordos, vencimentos e pagamentos (Valor e Regularização).
 */
 
-------------------------------> Definições de variaveis e controles de ambiente
-
-
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcFunilUnique360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.FunilUnique360',
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DiasReprocesso int,
+        @MesIni date,
+        @MenorDataAnalitico date,
+        @Mensagem nvarchar(2048),
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
-        @LinhaErro int,
-		@DataIni datetime,
-		@DataFim datetime;
+        @LinhaErro int;
 
---/* Inicia o controle de logs */
-Exec dbDataDwItau.[log].ProcControles
+/* Janela: [@DataIni, @DataFim]. Padrão: últimos N dias (etl.Parametros 'DiasReprocessoResumos') até hoje */
+Select
+    @DiasReprocesso = Try_convert(int, Valor)
+From etl.Parametros
+Where
+    NomeParametro = 'DiasReprocessoResumos';
+
+Set @DataFim = Isnull(@DataFim, Convert(date, Getdate()));
+Set @DataIni = Isnull(@DataIni, Dateadd(day, -Isnull(@DiasReprocesso, 3), @DataFim));
+Set @MesIni = Datefromparts(Year(@DataIni), Month(@DataIni), 1);
+
+/* Inicia o controle de logs */
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Validação do controle de carga
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+If @DataIni > @DataFim
+    Throw 50030, 'Janela inválida: @DataIni maior que @DataFim.', 1;
+
+If not exists (Select 1 From itau.DevedoresDia360 Where Data = @DataFim)
+    Throw 50007, 'itau.DevedoresDia360 sem dados do dia: execute itau.DevedoresDia360 antes.', 1;
+
+/* O mês precisa estar inteiro na analítica. Só é erro se a Base360 tem dias do mês que a analítica não tem
+   (ex.: analítica começou a rodar no meio do mês). Ambiente novo, sem Base360 antes, segue normalmente. */
+Select
+    @MenorDataAnalitico = Min(Data)
+From itau.DevedoresDia360;
+
+If @MenorDataAnalitico > @MesIni
+   and exists (Select 1 From itau.Base360 Where Data >= @MesIni and Data < @MenorDataAnalitico)
+Begin
+    Set @Mensagem = N'ProcFunilUnique360: o mês de ' + Convert(nvarchar(10), @MesIni, 103)
+                  + N' não está inteiro na itau.DevedoresDia360 (começa em ' + Convert(nvarchar(10), @MenorDataAnalitico, 103)
+                  + N'). Execute itau.ProcDevedoresDia360 com @DataIni = o dia 1 do mês antes.';
+    Throw 50011, @Mensagem, 1;
+End;
 
 --------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | AnaliticoUnique
+Drop table if exists #Dias;
+Create table #Dias (
+    Data date not null primary key,
+    MesInicio date not null,
+    DiaUtil int null
+);
 
-If Object_id('Tempdb..#AnaliticoUnique') Is not null Drop table #AnaliticoUnique;
-Create table #AnaliticoUnique (
-	IdDevedor int,
-	CodigoReferencia smallint,
-	Carteira varchar(64),
+Drop table if exists #RankFaixa;
+Create table #RankFaixa (
+    Tipo char(2) not null,      /* FA = atraso (e congelada), FV = valor, FP = plano pago */
+    Faixa varchar(32) not null,
+    Ordem int not null,
+    Primary key (Tipo, Faixa)
+);
+
+Drop table if exists #DiaDevedor;
+Create table #DiaDevedor (
+    MesInicio date not null,
+    Data date not null,
+    IdDevedor int not null,
+    CodigoReferencia smallint not null,
+    Carteira varchar(64),
+	Produto varchar(64),
+	Subproduto varchar(16),
+	Cluster char(2),
+    FaixaAtraso varchar(32),
+    FaixaValor varchar(32),
+    OrdemAtraso int,
+    OrdemValor int,
+	SaldoVencido money,
+	ValorRegularizacao money,
+    ValorSaldoVencido money,
+    Entrada smallint,
+    Mailing smallint,
+    Trabalhado smallint,
+    Atendimento smallint,
+    CPC smallint,
+    Acordo smallint,
+    AcordoDireto smallint,
+    AcordoIndireto smallint,
+    Vencimento smallint,
+    Pagamento smallint
+);
+
+Drop table if exists #DevedorMes;
+Create table #DevedorMes (
+    IdSegmento int null,
+    MesInicio date not null,
+    IdDevedor int not null,
+    CodigoReferencia smallint not null,
+    Carteira varchar(64),
 	Produto varchar(64),
 	SubProduto varchar(64),
-	Cluster varchar(4),
-	FaixaAtraso varchar(32),
-	FaixaValor varchar(32),
-	Base datetime,
-	Mailing datetime,
-	TrabalhadoDiscador datetime,
-	TrabalhadoDiscadorDigital datetime,
-	TrabalhadoCRM datetime,
-	Atendido datetime,
-	CPC datetime,
-	Acordo datetime,
-	Vencimento datetime,
-	Pagamento datetime
+	Cluster char(2),
+    FaixaAtraso varchar(32),
+    FaixaValor varchar(32),
+    ValorSaldoVencido money,
+	ValorRegularizacao money,
+    DtBase date,
+    DtEntrada date,
+    DtMailing date,
+    DtTrabalhado date,
+    DtAtendimento date,
+    DtCPC date,
+    DtAcordo date,
+    DtAcordoDireto date,
+    DtAcordoIndireto date,
+    DtVencimento date,
+    DtPagamento date
+);
+
+Drop table if exists #Segmento;
+Create table #Segmento (
+    IdSegmento int not null primary key,
+    MesInicio date not null,
+    CodigoReferencia smallint not null,
+    Carteira varchar(64),
+	Produto varchar(64),
+	SubProduto varchar(16),
+	Cluster char(2),
+    FaixaAtraso varchar(32),
+    FaixaValor varchar(32)
+);
+
+Drop table if exists #Incremento;
+Create table #Incremento (
+    IdSegmento int not null,
+    Data date not null,
+    Medida varchar(40) not null,
+    Valor money null
+);
+
+Drop table if exists #Diario;
+Create table #Diario (
+    IdSegmento int not null,
+    Data date not null,
+    Base money,
+    Entrada money,
+    ValorSaldoVencido money,
+	ValorRegularizacao money,
+    Mailing money,
+    Trabalhado money,
+    Atendimento money,
+    CPC money,
+    Acordo money,
+    AcordoDireto money,
+    AcordoIndireto money,
+    ValorAcordo money,
+    ValorAcordoSaldoVencido money,
+	ValorAcordoRegularizacao money,
+    Vencimento money,
+    ValorVencimento money,
+    ValorVencimentoSaldoVencido money,
+	ValorVencimentoRegularizacao money,
+    Pagamento money,
+    ValorPagamento money,
+    ValorPagamentoSaldoVencido money,
+	ValorPagamentoRegularizacao money,
+    Primary key (IdSegmento, Data)
 );
 
 ------------------------------> Carga das tabelas temporarias
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
-Set @DataIni = (Select
-					Dateadd(mm,Datediff(mm, 0, Isnull(Max(DataHoraFim),Getdate())),0)
-				From dbDataDwItau.log.ControleExecucoes With(nolock)
-				Where
-					NomeProcedure = 'ProcFunilUnique360'
-					and StatusExecucao = 'Concluida');
-
-Set @DataFim = (Select
-					Isnull(Max(DataHoraFim),Getdate())
-				From dbDataDwItau.log.ControleExecucoes With(nolock)
-				Where
-					NomeProcedure = 'ProcFunilUnique360'
-					and StatusExecucao = 'Concluida');
-
-With BaseUnique as (
-
-	Select
-		IdDevedor,	
-		CodigoReferencia,
-		Carteira,
-		Produto,
-		SubProduto,
-		Cluster,
-		Max(FaixaAtraso) as FaixaAtraso,	
-		Max(FaixaValor) as FaixaValor,
-		Min(Data) as Base
-	From dbDataDwItau.itau.Base360 a With(nolock)
-	Where
-		Data between @DataIni and @DataFim
-		and CodigoReferencia = 777
-	Group by
-		IdDevedor,
-		CodigoReferencia,
-		Carteira,
-		Produto,
-		SubProduto,
-		Cluster
-
-),
-
-MailingUnique as (
-
-	Select
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster,
-		Max(b.FaixaAtraso) as FaixaAtraso,	
-		Max(b.FaixaValor) as FaixaValor,
-		Min(a.Data) as Mailing
-	From dbDataDwItau.itau.BaseMailing360 a With(nolock)
-	Inner join dbDataDwItau.itau.Base360 b With(nolock) on a.IdBase = b.IdBase
-	Where
-		a.Data between @DataIni and @DataFim
-		and a.IdRetirada is null
-		and CodigoReferencia = 777
-	Group by
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster
-
-),
-
-DiscadorUnique as (
-
-	Select
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster,
-		Max(b.FaixaAtraso) as FaixaAtraso,	
-		Max(b.FaixaValor) as FaixaValor,
-		Min(a.Data) as TrabalhadoDiscador
-	From dbDataDwItau.itau.Discador360 a With(nolock)
-	Inner join dbDataDwItau.itau.Base360 b With(nolock) on a.IdBase = b.IdBase
-	Where
-		a.Data between @DataIni and @DataFim
-		and CodigoReferencia = 777
-	Group by
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster
-
-),
-
-DiscadorDigitalUnique as (
-
-	Select
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster,
-		Max(b.FaixaAtraso) as FaixaAtraso,	
-		Max(b.FaixaValor) as FaixaValor,
-		Min(a.Data) as TrabalhadoDiscadorDigital
-	From dbDataDwItau.itau.DiscadorDigital360 a With(nolock)
-	Inner join dbDataDwItau.itau.Base360 b With(nolock) on a.IdBase = b.IdBase
-	Where
-		a.Data between @DataIni and @DataFim
-		and a.CodigoReferencia = 777
-	Group by
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster
-
-),
-
-CRMUnique as (
-
-	Select
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster,
-		Max(b.FaixaAtraso) as FaixaAtraso,	
-		Max(b.FaixaValor) as FaixaValor,
-		Min(a.Data) as TrabalhadoCRM,
-		Min(Case when a.Atendimento = 1 then a.Data end) as Atendido,
-		Min(Case when a.CPC = 1 then a.Data end) as CPC,
-		Min(Case when a.Acordo = 1 then a.Data end) as AcordoCRM
-	From dbDataDwItau.itau.CRM360 a With(nolock)
-	Inner join dbDataDwItau.itau.Base360 b With(nolock) on a.IdBase = b.IdBase
-	Where
-		a.Data between @DataIni and @DataFim
-		and CodigoReferencia = 777
-	Group by
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster
-
-),
-
-AcordoUnique as (
-
-	Select
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster,
-		Max(b.FaixaAtraso) as FaixaAtraso,	
-		Max(b.FaixaValor) as FaixaValor,
-		Min(a.Data) as Acordo
-	From dbDataDwItau.itau.Acordos360 a With(nolock)
-	Inner join dbDataDwItau.itau.Base360 b With(nolock) on a.IdBase = b.IdBase
-	Where
-		a.Data between @DataIni and @DataFim
-		and CodigoReferencia = 777
-	Group by
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster
-
-),
-
-VencimentoUnique as (
-
-	Select
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster,
-		Max(b.FaixaAtraso) as FaixaAtraso,	
-		Max(b.FaixaValor) as FaixaValor,
-		Min(a.Data) as Vencimento
-	From dbDataDwItau.itau.Vencimentos360 a With(nolock)
-	Inner join dbDataDwItau.itau.Base360 b With(nolock) on a.IdBase = b.IdBase
-	Where
-		a.Data between @DataIni and @DataFim
-		and CodigoReferencia = 777
-	Group by
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster
-
-),
-
-PagamentoUnique as (
-
-	Select
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster,
-		Max(b.FaixaAtraso) as FaixaAtraso,	
-		Max(b.FaixaValor) as FaixaValor,
-		Min(a.Data) as Pagamento
-	From dbDataDwItau.itau.Pagamentos360 a With(nolock)
-	Inner join dbDataDwItau.itau.Base360 b With(nolock) on a.IdBase = b.IdBase
-	Where
-		a.Data between @DataIni and @DataFim
-		and CodigoReferencia = 777
-	Group by
-		b.IdDevedor,
-		b.CodigoReferencia,
-		b.Carteira,
-		b.Produto,
-		b.SubProduto,
-		b.Cluster
-
+With Dias as (
+    Select @MesIni as Data
+    Union all
+    Select
+        Dateadd(day, 1, Data)
+    From Dias
+    Where
+        Data < @DataFim
 )
-
-Insert into #AnaliticoUnique
+Insert into #Dias (
+                    Data,
+                    MesInicio
+                  )
 Select
-	a.IdDevedor,
-	a.CodigoReferencia,
-	a.Carteira,
-	a.Produto,
-	a.SubProduto,
-	a.Cluster,
-	a.FaixaAtraso,
-	a.FaixaValor,
-	Convert(date,a.Base) as Base,
-	Convert(date,b.Mailing) as Mailing,
-	Convert(date,c.TrabalhadoDiscador) as TrabalhadoDiscador,
-	Convert(date,d.TrabalhadoDiscadorDigital) as TrabalhadoDiscadorDigital,
-	Convert(date,e.TrabalhadoCRM) as TrabalhadoCRM,
-	Convert(date,e.Atendido) as Atendido,
-	Convert(date,e.CPC) as CPC,
-	Convert(date,Isnull(f.Acordo,e.AcordoCRM)) as Acordo,
-	Convert(date,Isnull(h.Pagamento,g.Vencimento)) as Vencimento,
-	Convert(date,h.Pagamento) as Pagamento
-From BaseUnique a
-Left join MailingUnique b on a.IdDevedor = b.IdDevedor
-							  and a.CodigoReferencia = b.CodigoReferencia
-							  and a.Carteira = b.Carteira
-							  and a.Produto = b.Produto
-							  and a.SubProduto = b.SubProduto
-							  and a.Cluster = b.Cluster
-							  and a.FaixaAtraso = b.FaixaAtraso
-							  and a.FaixaValor = b.FaixaValor
-Left join DiscadorUnique c on a.IdDevedor = c.IdDevedor
-							  and a.CodigoReferencia = c.CodigoReferencia
-							  and a.Carteira = c.Carteira
-							  and a.Produto = c.Produto
-							  and a.SubProduto = c.SubProduto
-							  and a.Cluster = c.Cluster
-							  and a.FaixaAtraso = c.FaixaAtraso
-							  and a.FaixaValor = c.FaixaValor
-Left join DiscadorDigitalUnique d on a.IdDevedor = d.IdDevedor
-									 and a.CodigoReferencia = d.CodigoReferencia
-									 and a.Carteira = d.Carteira
-									 and a.Produto = d.Produto
-									 and a.SubProduto = d.SubProduto
-									 and a.Cluster = d.Cluster
-									 and a.FaixaAtraso = d.FaixaAtraso
-									 and a.FaixaValor = d.FaixaValor
-Left join CRMUnique e on a.IdDevedor = e.IdDevedor
-						 and a.CodigoReferencia = e.CodigoReferencia
-						 and a.Carteira = e.Carteira
-						 and a.Produto = e.Produto
-						 and a.SubProduto = e.SubProduto
-						 and a.Cluster = e.Cluster
-						 and a.FaixaAtraso = e.FaixaAtraso
-						 and a.FaixaValor = e.FaixaValor
-Left join AcordoUnique f on a.IdDevedor = f.IdDevedor
-							and a.CodigoReferencia = f.CodigoReferencia
-						    and a.Carteira = f.Carteira
-						    and a.Produto = f.Produto
-						    and a.SubProduto = f.SubProduto
-						    and a.Cluster = f.Cluster
-						    and a.FaixaAtraso = f.FaixaAtraso
-						    and a.FaixaValor = f.FaixaValor
-Left join VencimentoUnique g on a.IdDevedor = g.IdDevedor
-							   and a.CodigoReferencia = g.CodigoReferencia
-						       and a.Carteira = g.Carteira
-						       and a.Produto = g.Produto
-						       and a.SubProduto = g.SubProduto
-						       and a.Cluster = g.Cluster
-						       and a.FaixaAtraso = g.FaixaAtraso
-						       and a.FaixaValor = g.FaixaValor
-Left join PagamentoUnique h on a.IdDevedor = h.IdDevedor
-							   and a.CodigoReferencia = h.CodigoReferencia
-						       and a.Carteira = h.Carteira
-						       and a.Produto = h.Produto
-						       and a.SubProduto = h.SubProduto
-						       and a.Cluster = h.Cluster
-						       and a.FaixaAtraso = h.FaixaAtraso
-						       and a.FaixaValor = h.FaixaValor;
+    Data,
+    Datefromparts(Year(Data), Month(Data), 1)
+From Dias
+Option (Maxrecursion 400);
 
-------------------------------> Persistência final
+/* DiaUtil é nulo em fim de semana e feriado */
+Update d
+Set d.DiaUtil = c.DiaUtil
+From #Dias d
+Inner join [srv-dbbi].Dw.geral.Calendario c With(nolock) on c.Data = d.Data;
 
-Set @Etapa = 'Persistência final';
+------------------------------> Carga da ordem das faixas
 
-Declare @DataIniLoop datetime = @DataIni,
-		@DataFimLoop datetime = @DataFim,
-		@DiaUtil int;
+Set @Etapa = 'Carga da ordem das faixas';
 
-Delete from dbDataDwItau.itau.FunilUnique360 Where Data between @DataIni and @DataFim;
+Insert into #RankFaixa (
+                        Tipo,
+                        Faixa,
+                        Ordem
+                    )
+Select
+    'FA',
+    FaixaAtraso,
+    Max(Ordem)
+From (Select
+          FaixaAtraso,
+          Dense_rank() Over (Order by DiasAte) as Ordem
+      From itau.FaixaAtrasos360
+      Where
+          FaixaAtraso is not null) a
+Group by
+    FaixaAtraso
+Union all
+Select
+    'FV',
+    FaixaValor,
+    Max(Ordem)
+From (Select
+          FaixaValor,
+          Dense_rank() Over (Order by ValorAte) as Ordem
+      From itau.FaixaValores360
+      Where
+          FaixaValor is not null) a
+Group by
+    FaixaValor
 
+------------------------------> Carga dos dias do mês por contrato
 
-While @DataIniLoop <= @DataFimLoop
-Begin
+Set @Etapa = 'Carga dos dias do mes por contrato';
 
-	
-	Set @DiaUtil = (Select DiaUtil From [srv-dbbi].dw.geral.Calendario With(nolock) Where Data = @DataIniLoop);
+Insert into #DiaDevedor (
+						 MesInicio,
+						 Data,
+						 IdDevedor,
+						 CodigoReferencia,
+						 Carteira,
+						 Produto,
+						 Subproduto,
+						 Cluster,
+						 FaixaAtraso,
+						 FaixaValor,
+						 OrdemAtraso,
+						 OrdemValor,
+						 SaldoVencido,
+						 ValorRegularizacao,
+						 Entrada,
+						 Mailing,
+						 Trabalhado,
+						 Atendimento,
+						 CPC,
+						 Acordo,
+						 AcordoDireto,
+						 AcordoIndireto,
+						 Vencimento,
+						 Pagamento
+                        )
+Select
+    Datefromparts(Year(x.Data), Month(x.Data), 1),
+    x.Data,
+    x.IdDevedor,
+    x.CodigoReferencia,
+    x.Carteira,
+	x.Produto,
+	x.Subproduto,
+	x.Cluster,
+    x.FaixaAtraso,
+    x.FaixaValor,
+    Isnull(fa.Ordem, 0),
+    Isnull(fv.Ordem, 0),
+    x.SaldoVencido,
+	x.ValorRegularizacao,
+    x.Entrada,
+    x.Mailing,
+    x.Trabalhado,
+    x.Atendimento,
+    x.CPC,
+    x.Acordo,
+    x.AcordoDireto,
+    x.AcordoIndireto,
+    x.Vencimento,
+    x.Pagamento
+From itau.DevedoresDia360 x
+Left join #RankFaixa fa on fa.Tipo = 'FA' and fa.Faixa = x.FaixaAtraso
+Left join #RankFaixa fv on fv.Tipo = 'FV' and fv.Faixa = x.FaixaValor
+Where
+    x.Data >= @MesIni
+    and x.Data <= @DataFim;
 
-	Insert into itau.FunilUnique360
-	Select
-		Year(@DataIniLoop) as Ano,
-		Month(@DataIniLoop) as Mes,
-		@DataIniLoop as Data,
-		@DiaUtil as DiaUtil,
-		CodigoReferencia,
-		Carteira,
-		Produto,
-		SubProduto,
-		Cluster,
-		FaixaAtraso,
-		FaixaValor,
-		Count(Case when Base <= @DataIniLoop then IdDevedor end) as Base,
-		Count(Case when Mailing <= @DataIniLoop or TrabalhadoDiscador <= @DataIniLoop or TrabalhadoDiscadorDigital <= @DataIniLoop or TrabalhadoCRM <= @DataIniLoop then IdDevedor end) as Mailing,
-		Count(Case when TrabalhadoDiscador <= @DataIniLoop or TrabalhadoDiscadorDigital <= @DataIniLoop or TrabalhadoCRM <= @DataIniLoop then IdDevedor end) as Trabalhado,
-		Count(Case when Atendido <= @DataIniLoop then IdDevedor end) as Atendido,
-		Count(Case when CPC <= @DataIniLoop then IdDevedor end) as CPC,
-		Count(Case when Acordo <= @DataIniLoop then IdDevedor end) as Acordo,
-		Count(Case when Vencimento <= @DataIniLoop then IdDevedor end) as Vencimento,
-		Count(Case when Pagamento <= @DataIniLoop then IdDevedor end) as Pagamento
-	From #AnaliticoUnique
-	Group by
-		CodigoReferencia,
-		Carteira,
-		Produto,
-		SubProduto,
-		Cluster,
-		FaixaAtraso,
-		FaixaValor;
+Set @LinhasOrigem = @@Rowcount;
 
-Set @DataHoraFim = Getdate();
+Create clustered index IxDiaContrato on #DiaDevedor (MesInicio, IdDevedor, CodigoReferencia, Data);
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.[log].ProcControles
+------------------------------> Contrato no mês: primeira data de cada etapa e maior faixa
+
+Set @Etapa = 'Contrato no mes';
+
+Insert into #DevedorMes (
+                         MesInicio,
+						 IdDevedor,
+						 CodigoReferencia,
+						 Carteira,
+						 Produto,
+						 SubProduto,
+						 Cluster,
+						 FaixaAtraso,
+						 FaixaValor,
+						 ValorSaldoVencido,
+						 ValorRegularizacao,
+						 DtBase,
+						 DtEntrada,
+						 DtMailing,
+						 DtTrabalhado,
+						 DtAtendimento,
+						 DtCPC,
+						 DtAcordo,
+						 DtAcordoDireto,
+						 DtAcordoIndireto,
+						 DtVencimento,
+						 DtPagamento
+                        )
+Select Distinct
+	g.MesInicio,
+	g.IdDevedor,
+	g.CodigoReferencia,
+	g.Carteira,
+	g.Produto,
+	g.SubProduto,
+	g.Cluster,
+	fa.FaixaAtraso,
+	fv.FaixaValor,
+	g.ValorSaldoVencido,
+	g.ValorRegularizacao,
+	g.DtBase,
+	g.DtEntrada,
+	g.DtMailing,
+	g.DtTrabalhado,
+	g.DtAtendimento,
+	g.DtCPC,
+	g.DtAcordo,
+	g.DtAcordoDireto,
+	g.DtAcordoIndireto,
+	g.DtVencimento,
+	g.DtPagamento
+From (Select
+          MesInicio,
+          IdDevedor,
+          CodigoReferencia,
+          Max(Carteira) as Carteira,
+		  Max(Produto) as Produto,
+		  Max(SubProduto) as SubProduto,
+		  Max(Cluster) as Cluster,
+          Max(ValorSaldoVencido) as ValorSaldoVencido,
+		  Max(ValorRegularizacao) as ValorRegularizacao,
+          Min(Data) as DtBase,
+          Min(Case when Entrada > 0 then Data end) as DtEntrada,
+          Min(Case when Mailing > 0 or Trabalhado > 0 then Data end) as DtMailing,
+          Min(Case when Trabalhado > 0 then Data end) as DtTrabalhado,
+          Min(Case when Atendimento > 0 then Data end) as DtAtendimento,
+          Min(Case when CPC > 0 then Data end) as DtCPC,
+          Min(Case when Acordo > 0 then Data end) as DtAcordo,
+          Min(Case when AcordoDireto > 0 then Data end) as DtAcordoDireto,
+          Min(Case when AcordoIndireto > 0 then Data end) as DtAcordoIndireto,
+          Min(Case when Vencimento > 0 then Data end) as DtVencimento,
+          Min(Case when Pagamento > 0 then Data end) as DtPagamento
+      From #DiaDevedor
+      Group by
+          MesInicio,
+          IdDevedor,
+          CodigoReferencia) g
+Outer apply (Select top 1
+                 FaixaAtraso
+             From #DiaDevedor d
+             Where
+                 d.MesInicio = g.MesInicio
+                 and d.IdDevedor = g.IdDevedor
+                 and d.CodigoReferencia = g.CodigoReferencia
+             Order by
+                 d.OrdemAtraso desc,
+                 d.Data desc) fa
+Outer apply (Select top 1
+                 FaixaValor
+             From #DiaDevedor d
+             Where
+                 d.MesInicio = g.MesInicio
+                 and d.IdDevedor = g.IdDevedor
+                 and d.CodigoReferencia = g.CodigoReferencia
+             Order by
+                 d.OrdemValor desc,
+                 d.Data desc) fv;
+
+Create clustered index IxContratoMes on #DevedorMes (MesInicio, IdDevedor, CodigoReferencia);
+
+/* Segmento = mês + carteira + faixas do mês */
+With Numeracao as (
+    Select
+        IdSegmento,
+        Dense_rank() Over (Order by MesInicio, CodigoReferencia, Carteira, Produto, SubProduto, Cluster, FaixaAtraso, FaixaValor) as Numero
+    From #DevedorMes
+)
+Update Numeracao
+Set IdSegmento = Numero;
+
+Insert into #Segmento (
+                        IdSegmento,
+                        MesInicio,
+                        CodigoReferencia,
+                        Carteira,
+						Produto,
+						SubProduto,
+						Cluster,
+                        FaixaAtraso,
+                        FaixaValor
+                       )
+Select distinct
+    IdSegmento,
+    MesInicio,
+    CodigoReferencia,
+    Carteira,
+	Produto,
+	SubProduto,
+	Cluster,
+    FaixaAtraso,
+    FaixaValor
+From #DevedorMes;
+
+------------------------------> Incrementos por dia
+
+Set @Etapa = 'Incrementos por dia';
+
+--- | Contagens únicas e saldo vencido: entram no dia da primeira ocorrência
+
+Insert into #Incremento (
+                            IdSegmento,
+                            Data,
+                            Medida,
+                            Valor
+                        )
+Select
+    m.IdSegmento,
+    v.Data,
+    v.Medida,
+    v.Valor
+From #DevedorMes m
+Cross apply (Values
+                    ('Base', m.DtBase, 1),
+                    ('Entrada', m.DtEntrada, 1),
+                    ('ValorSaldoVencido', m.DtBase, m.ValorSaldoVencido),
+					('ValorRegularizacao', m.DtBase, m.ValorRegularizacao),
+                    ('Mailing', m.DtMailing, 1),
+                    ('Trabalhado', m.DtTrabalhado, 1),
+                    ('Atendimento', m.DtAtendimento, 1),
+                    ('CPC', m.DtCPC, 1),
+                    ('Acordo', m.DtAcordo, 1),
+                    ('AcordoDireto', m.DtAcordoDireto, 1),
+                    ('AcordoIndireto', m.DtAcordoIndireto, 1),
+                    ('Vencimento', m.DtVencimento, 1),
+                    ('Pagamento', m.DtPagamento, 1),
+                    ('ValorAcordoSaldoVencido', m.DtAcordo, m.ValorSaldoVencido),
+					('ValorAcordoRegularizacao', m.DtAcordo, m.ValorRegularizacao),
+                    ('ValorVencimentoSaldoVencido', m.DtVencimento, m.ValorSaldoVencido),
+					('ValorVencimentoRegularizacao', m.DtVencimento, m.ValorRegularizacao),
+                    ('ValorPagamentoSaldoVencido', m.DtPagamento, m.ValorSaldoVencido),
+					('ValorPagamentosRegularizacao', m.DtPagamento, m.ValorRegularizacao)
+            ) v (Medida, Data, Valor)
+Where
+    v.Data is not null;
+
+--- | Valores: entram no dia em que aconteceram (acumulado dos valores diários)
+
+Insert into #Incremento (
+                            IdSegmento,
+                            Data,
+                            Medida,
+                            Valor
+                        )
+Select
+    m.IdSegmento,
+    x.Data,
+    v.Medida,
+    v.Valor
+From itau.DevedoresDia360 x
+Inner join #DevedorMes m on m.MesInicio = Datefromparts(Year(x.Data), Month(x.Data), 1)
+                             and m.IdDevedor = x.IdDevedor
+                             and m.CodigoReferencia = x.CodigoReferencia
+Cross apply (Values
+                    ('ValorAcordo', x.ValorAcordo),
+                    ('ValorVencimento', x.ValorVencimento),
+                    ('ValorPagamento', x.ValorPagamento)
+            ) v (Medida, Valor)
+Where
+    x.Data >= @MesIni
+    and x.Data <= @DataFim
+    and v.Valor is not null;
+
+Insert into #Diario (
+                    IdSegmento,
+                    Data,
+                    Base,
+                    Entrada,
+                    ValorSaldoVencido,
+					ValorRegularizacao,
+                    Mailing,
+                    Trabalhado,
+                    Atendimento,
+                    CPC,
+                    Acordo,
+                    AcordoDireto,
+                    AcordoIndireto,
+                    ValorAcordo,
+                    ValorAcordoSaldoVencido,
+					ValorAcordoRegularizacao,
+                    Vencimento,
+                    ValorVencimento,
+                    ValorVencimentoSaldoVencido,
+					ValorVencimentoRegularizacao,
+                    Pagamento,
+                    ValorPagamento,
+                    ValorPagamentoSaldoVencido,
+					ValorPagamentoRegularizacao
+                )
+Select
+    IdSegmento,
+    Data,
+    Sum(Case when Medida = 'Base' then Valor end),
+    Sum(Case when Medida = 'Entrada' then Valor end),
+    Sum(Case when Medida = 'ValorSaldoVencido' then Valor end),
+	Sum(Case When Medida = 'ValorRegularizacao' then Valor end),
+    Sum(Case when Medida = 'Mailing' then Valor end),
+    Sum(Case when Medida = 'Trabalhado' then Valor end),
+    Sum(Case when Medida = 'Atendimento' then Valor end),
+    Sum(Case when Medida = 'CPC' then Valor end),
+    Sum(Case when Medida = 'Acordo' then Valor end),
+    Sum(Case when Medida = 'AcordoDireto' then Valor end),
+    Sum(Case when Medida = 'AcordoIndireto' then Valor end),
+    Sum(Case when Medida = 'ValorAcordo' then Valor end),
+    Sum(Case when Medida = 'ValorAcordoSaldoVencido' then Valor end),
+	Sum(Case when Medida = 'ValorAcordoRegularizacao' then Valor end),
+    Sum(Case when Medida = 'Vencimento' then Valor end),
+    Sum(Case when Medida = 'ValorVencimento' then Valor end),
+    Sum(Case when Medida = 'ValorVencimentoSaldoVencido' then Valor end),
+	Sum(Case when Medida = 'ValorVencimentoRegularizacao' then Valor end),
+    Sum(Case when Medida = 'Pagamento' then Valor end),
+    Sum(Case when Medida = 'ValorPagamento' then Valor end),
+    Sum(Case when Medida = 'ValorPagamentoSaldoVencido' then Valor end),
+	Sum(Case when Medida = 'ValorPagamentoRegularizacao' then Valor end)
+From #Incremento
+Group by
+    IdSegmento,
+    Data;
+
+------------------------------> Persistencia final
+
+Set @Etapa = 'Persistencia final';
+
+Begin Transaction;
+
+--- | Substitui o(s) mês(es) da janela, do dia 1 até @DataFim
+
+Delete a
+From itau.FunilUnique360 a
+Where
+    a.Data >= @MesIni
+    and a.Data <= @DataFim;
+
+--- | Soma acumulada no mês (1 linha por dia x segmento, a partir do primeiro contrato do segmento)
+
+Insert into itau.FunilUnique360 (
+                                Ano,
+								Mes,
+								Data,
+								DiaUtil,
+								CodigoReferencia,
+								Carteira,
+								Produto,
+								SubProduto,
+								Cluster,
+								FaixaAtraso,
+								FaixaValor,
+								Base,
+								Mailing,
+								Trabalhado,
+								Atendido,
+								CPC,
+								Acordo,
+								Vencimento,
+								Pagamento,
+								ValorRegularizacao,
+								ValorSaldoVencido,
+								ValorAcordo,
+								ValorAcordoRegularizacao,
+								ValorVencimento,
+								ValorVencimentoRegularizacao,
+								ValorPagamento,
+								ValorPagamentoRegularizacao
+                            )
+Select
+    Year(a.Data),
+    Month(a.Data),
+    Data,
+	DiaUtil,
+	CodigoReferencia,
+	Carteira,
+	Produto,
+	SubProduto,
+	Cluster,
+	FaixaAtraso,
+	FaixaValor,
+	Base,
+	Mailing,
+	Trabalhado,
+	Atendido,
+	CPC,
+	Acordo,
+	Vencimento,
+	Pagamento,
+	ValorRegularizacao,
+	ValorSaldoVencido,
+	ValorAcordo,
+	ValorAcordoRegularizacao,
+	ValorVencimento,
+	ValorVencimentoRegularizacao,
+	ValorPagamento,
+	ValorPagamentoRegularizacao
+From (Select
+      c.Data,
+      c.DiaUtil,
+      s.CodigoReferencia,
+      s.Carteira,
+	  s.Produto,
+	  s.SubProduto,
+	  s.Cluster,
+      s.FaixaAtraso,
+      s.FaixaValor,
+      Convert(int, Sum(Isnull(d.Base, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as Base,
+      Convert(int, Sum(Isnull(d.Entrada, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as Entrada,
+      Sum(Isnull(d.ValorSaldoVencido, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorSaldoVencido,
+	  Sum(Isnull(d.ValorRegularizacao, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorRegularizacao,
+      Convert(int, Sum(Isnull(d.Mailing, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as Mailing,
+      Convert(int, Sum(Isnull(d.Trabalhado, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as Trabalhado,
+      Convert(int, Sum(Isnull(d.Atendimento, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as Atendido,
+      Convert(int, Sum(Isnull(d.CPC, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as CPC,
+      Convert(int, Sum(Isnull(d.Acordo, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as Acordo,
+      Convert(int, Sum(Isnull(d.AcordoDireto, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as AcordoDireto,
+      Convert(int, Sum(Isnull(d.AcordoIndireto, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as AcordoIndireto,
+      Sum(Isnull(d.ValorAcordo, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorAcordo,
+      Sum(Isnull(d.ValorAcordoSaldoVencido, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorAcordoSaldoVencido,
+	  Sum(Isnull(d.ValorAcordoRegularizacao, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorAcordoRegularizacao,
+      Convert(int, Sum(Isnull(d.Vencimento, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as Vencimento,
+      Sum(Isnull(d.ValorVencimento, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorVencimento,
+      Sum(Isnull(d.ValorVencimentoSaldoVencido, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorVencimentoSaldoVencido,
+	  Sum(Isnull(d.ValorVencimentoRegularizacao, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorVencimentoRegularizacao,
+      Convert(int, Sum(Isnull(d.Pagamento, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding)) as Pagamento,
+      Sum(Isnull(d.ValorPagamento, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorPagamento,
+      Sum(Isnull(d.ValorPagamentoSaldoVencido, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorPagamentoSaldoVencido,
+	  Sum(Isnull(d.ValorPagamentoRegularizacao, 0)) Over (Partition by s.IdSegmento Order by c.Data Rows unbounded preceding) as ValorPagamentoRegularizacao
+      From #Segmento s
+      Inner join #Dias c on c.MesInicio = s.MesInicio
+      Left join #Diario d on d.IdSegmento = s.IdSegmento
+                             and d.Data = c.Data) a
+Where
+    a.Base > 0;    /* dias anteriores à entrada do primeiro contrato do segmento não geram linha */
+
+Set @LinhasInseridas = @@Rowcount;
+
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
+
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case
+                                when @DataFim > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataFim)
+                                else UltimaDataAtualizacao
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaDestino = 'itau.FunilUnique360';
+    @NomeTabelaOrigem = 'itau.DevedoresDia360',
+    @NomeTabelaDestino = @NomeTabela,
+    @LinhasOrigem = @LinhasOrigem,
+    @LinhasInseridas = @LinhasInseridas,
+    @LinhasAtualizadas = @LinhasAtualizadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
-Set @DataIniLoop += 1;
-end;
+End Try
+Begin Catch
 
-end try
-begin catch
+    If @@Trancount > 0 Rollback Transaction;
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
 
-end catch
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
+
+End Catch;
+
+
+

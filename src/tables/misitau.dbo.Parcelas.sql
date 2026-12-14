@@ -3,19 +3,12 @@ Create table dbo.Parcelas (
 	IdTitulo int,
 	IdOrigem tinyint,
 	NumeroParcela smallint,
-	Tipo char(1),
 	IdSituacaoParcela char(1),
 	ValorPrincipal money,
 	DataVencimento datetime,
-	DataPrevisaoDevolucao datetime,
 	DataDevolucao datetime,
-	IdMotivoDevolucao char(2),
 	DataInclusao datetime,
 	IdUsuarioInclusao int,
 	DataAtualizacao datetime,
-	IdUsuarioAtualizacao int,
-	DataExclusao datetime,
-	IdUsuarioExclusao int,
-	ValidoDe datetime,
-	ValidoAte datetime
+	IdUsuarioAtualizacao int
 );

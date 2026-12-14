@@ -1,10 +1,18 @@
-Create or Alter procedure dbo.ProcTiposEventos as
+/****** Object:  StoredProcedure [dbo].[ProcTiposEventos]    Script Date: 14/12/2026 13:09:42 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   procedure [dbo].[ProcTiposEventos] as
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcTiposEventos
+    Origem: glo.TiposEventos
+    Destino: dbo.TiposEventos
+    Estratégia: Completa (tabela de domínio pequena): lê toda a origem e faz upsert por chave
     DataCriação: 24/07/2026
     Criado por: Leonardo Matheus talarico
     DataAtualização:
@@ -15,18 +23,21 @@ Create or Alter procedure dbo.ProcTiposEventos as
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
-Set nocount on;
+Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcTiposEventos',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.TiposEventos',
         @Etapa varchar(100) = 'Inicio',
-        @IdTipoEvento int,
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @UltimoId bigint = 0,
+        @NovoUltimoId bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
@@ -35,9 +46,8 @@ Declare @NomeProcedure varchar(128) = 'ProcTiposEventos',
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT
+    @IdExecucao = @IdExecucao Output;
 
 Begin try
 
@@ -50,11 +60,9 @@ Set @Etapa = 'Criacao das tabelas temporarias';
 If Object_id('Tempdb..#TiposEventos') Is not null Drop table #TiposEventos;
 Create table #TiposEventos (
     IdTipoEvento smallint,
-    IdTipoEventoReferencia smallint,
     IdSegmentacao char(1),
     CodigoEvento varchar(32),
     TipoEvento varchar(64),
-    Agendamento char(1),
     DataComplementar char(1),
     ExigeComplemento char(1),
     Sistema char(1),
@@ -65,125 +73,159 @@ Create table #TiposEventos (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
-Set @IdTipoEvento = (Select Max(IdTipoEvento) From misitau.dbo.TiposEventos With(nolock));
-
-Insert into #TiposEventos (
-                            IdTipoEvento,
-                            IdTipoEventoReferencia,
-                            IdSegmentacao,
-                            CodigoEvento,
-                            TipoEvento,
-                            Agendamento,
-                            DataComplementar,
-                            ExigeComplemento,
-                            Sistema,
-                            IdClassificacao
-                            )
+--- | Tabela de domínio: leitura completa (volume pequeno, pega também alterações de descrição)
+Insert into #TiposEventos With(Tablock) (
+                                        IdTipoEvento,
+                                        IdSegmentacao,
+                                        CodigoEvento,
+                                        TipoEvento,
+                                        DataComplementar,
+                                        ExigeComplemento,
+                                        Sistema,
+                                        IdClassificacao
+                                        )
 Select
     IdTipoEvento,
-    IdTipoEventoReferencia,
     IdSegmentacao,
     CodigoEvento,
     TipoEvento,
-    Agendamento,
     DataComplementar,
     ExigeComplemento,
     Sistema,
     IdClassificacao
-From misitau.glo.TiposEventos
+From glo.TiposEventos a
 Where
-    IdTipoEvento > isnull(@IdTipoEvento, 0);
+    1 = 1;
 
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem += @@Rowcount;
 
-------------------------------> Criacao de indices
+------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxTiposEventos on #TiposEventos (IdTipoEvento);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgTiposEventos on #TiposEventos (IdTipoEvento);
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Set @NovoUltimoId = null;
+
+
+Set @NovaUltimaData = null;
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
 
-Insert into misitau.dbo.TiposEventos (
-                                IdTipoEvento,
-                                IdTipoEventoReferencia,
-                                IdSegmentacao,
-                                CodigoEvento,
-                                TipoEvento,
-                                Agendamento,
-                                DataComplementar,
-                                ExigeComplemento,
-                                Sistema,
-                                IdClassificacao
-                                )
-Select
-    IdTipoEvento,
-    IdTipoEventoReferencia,
-    IdSegmentacao,
-    CodigoEvento,
-    TipoEvento,
-    Agendamento,
-    DataComplementar,
-    ExigeComplemento,
-    Sistema,
-    IdClassificacao
-From #TiposEventos a With(nolock)
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.CodigoEvento = s.CodigoEvento,
+    d.TipoEvento = s.TipoEvento,
+    d.Sistema = s.Sistema,
+    d.IdClassificacao = s.IdClassificacao
+From dbo.TiposEventos d
+Inner join #TiposEventos s on s.IdTipoEvento = d.IdTipoEvento
 Where
-    Not exists (Select 1
-                From misitau.dbo.TiposEventos b With(nolock)
-                Where
-                    a.IdTipoEvento = b.IdTipoEvento);
+    Exists (Select s.CodigoEvento, s.TipoEvento, s.Sistema, s.IdClassificacao
+            Except
+            Select d.CodigoEvento, d.TipoEvento, d.Sistema, d.IdClassificacao);
 
-Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere registros novos
+
+Insert into dbo.TiposEventos (
+                            IdTipoEvento,
+                            CodigoEvento,
+                            TipoEvento,
+                            Sistema,
+                            IdClassificacao
+                        )
+Select
+    s.IdTipoEvento,
+    s.CodigoEvento,
+    s.TipoEvento,
+    s.Sistema,
+    s.IdClassificacao
+From #TiposEventos s
+Where
+    Not exists (Select 1 
+                From dbo.TiposEventos d 
+                Where 
+                    d.IdTipoEvento = s.IdTipoEvento);
+
+Set @LinhasInseridas = @@Rowcount;
+
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
+
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'oco.TiposEventos',
-    @NomeTabelaDestino = 'dbo.TiposEventos',
+    @NomeTabelaOrigem = 'glo.TiposEventos',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;
+                     

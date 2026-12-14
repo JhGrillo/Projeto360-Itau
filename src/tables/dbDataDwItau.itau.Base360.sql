@@ -22,4 +22,6 @@ Create table dbDataDwItau.itau.Base360 (
 	ValorRegularizacao money,
 	FaixaValor varchar(32),
 	IdRetirada int,
+	Categoria varchar(100),
+	DataHoraAtualizacao datetime2
 );

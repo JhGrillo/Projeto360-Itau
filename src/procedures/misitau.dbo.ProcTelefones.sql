@@ -1,10 +1,20 @@
-Create or Alter Procedure dbo.ProcTelefones as 
+/****** Object:  StoredProcedure [dbo].[ProcTelefones]    Script Date: 14/12/2026 13:09:15 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [dbo].[ProcTelefones] as 
 
 ------------------------------> Descrição da procedure
 
 /*
 	Padrão de escrita: PascalCase
-	Nome: ProcTelefones
+    Nome: ProcTelefones
+    Origem: cob.Telefones
+    Destino: dbo.Telefones
+    Estratégia: Snapshot. Só os telefones dos devedores em dbo.Parcelas.
+                A cada execução monta o conjunto esperado em #Telefones e sincroniza dbo.Telefones na mesma transação:
+                atualiza o que mudou, insere o que entrou e remove o que saiu (devedor sem parcela aberta).
 	DataCriação: 27/07/2026
 	Criado por: Leonardo Matheus Talarico
 	DataAtualização: 02/10/2026
@@ -28,20 +38,16 @@ Create or Alter Procedure dbo.ProcTelefones as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcTelefones',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Telefones',
         @Etapa varchar(100) = 'Inicio',
-		@IdTelefone int,
-		@UltimaAtualizacao datetime,
-		@MediaUltimasExecucoes int,
-		@MediaVolumetria int,
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasRemovidas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
@@ -50,157 +56,120 @@ Declare @NomeProcedure varchar(128) = 'ProcTelefones',
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
 
---------------------------------> Criacao de tabelas temporarias
+------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Dados Origem
-
-If Object_id('Tempdb..#DadosOrigem') Is not null Drop table #DadosOrigem;
-Create table #DadosOrigem (
-
-	IdTelefone int,
-	IdDevedor int,
-	IdOrigem int,
-	IdQualificacao int,
-	IdPropriedade int,
-	DDD char(2),
-	Numero char(9),
-	Pontuacao decimal,
-	DataInclusao datetime,
-	DataAtualizacao datetime
+Drop table if exists #IdsDevedores;
+Create table #IdsDevedores (
+    IdDevedor int not null
 );
 
---- | Telefones
-
-If Object_id('Tempdb..#Telefones') Is not null Drop table #Telefones;
+Drop table if exists #Telefones;
 Create table #Telefones (
-
-	IdTelefone int,
-	IdDevedor int,
-	IdOrigem int,
-	IdQualificacao int,
-	IdPropriedade int,
-	DDD char(2),
-	Numero char(9),
-	Pontuacao decimal,
-	DataInclusao datetime,
-	DataAtualizacao datetime
+    IdTelefone int,
+    IdDevedor int,
+    IdOrigem tinyint,
+    IdQualificacao tinyint,
+    IdPropriedade tinyint,
+    DDD char(2),
+    Numero char(9),
+    Pontuacao decimal(4, 2),
+    DataInclusao datetime,
+    DataAtualizacao datetime
 );
 
 ------------------------------> Carga das tabelas temporarias
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere telefones na tabela
+--- | Devedores com parcela aberta (dados já carregados no destino, sem consultar a origem)
 
-Set @IdTelefone = (Select Max(IdTelefone) From misitau.dbo.Telefones With(nolock));
-Set @UltimaAtualizacao = (Select 
-                            Case
-                                when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day,-2,Convert(date,DataHoraInicio)))
-                                else Max(Convert(date,DataHoraInicio - 1))
-                            end
-                          From misitau.[log].ControleExecucoes
-                          Where
-                            NomeProcedure = 'ProcTelefones'
-                            and StatusExecucao = 'Concluida');
+Insert into #IdsDevedores With(Tablock) (IdDevedor)
+Select Distinct 
+    t.IdDevedor
+From dbo.Parcelas p
+Inner join dbo.Titulos t on t.IdTitulo = p.IdTitulo;
 
-With TelefonesCTE as (
-	Select 
-		IdTelefone
-	From misitau.cob.Telefones
-	Where
-		IdTelefone >= isnull(@IdTelefone, 0)
-		or DataAtualizacao >= @UltimaAtualizacao
-)
-Insert into #DadosOrigem (
-						  IdTelefone,
-						  IdDevedor,
-						  IdOrigem,
-						  IdQualificacao,
-						  IdPropriedade,
-						  DDD,
-						  Numero,
-						  Pontuacao,
-						  DataInclusao,
-						  DataAtualizacao
-						 )
+/* Parcelas vazia (expurgo ainda não recarregado ou falha na carga): não sincroniza, para não apagar os telefones */
+If Not exists (Select 1 From #IdsDevedores)
+    Throw 50005, 'Nenhuma parcela aberta em dbo.Parcelas: carga de telefones adiada.', 1;
+
+Create unique clustered index CxIdsDevedores on #IdsDevedores (IdDevedor);
+
+--- | Telefones desses devedores na origem
+Insert into #Telefones With(Tablock) (
+                                        IdTelefone,
+                                        IdDevedor,
+                                        IdOrigem,
+                                        IdQualificacao,
+                                        IdPropriedade,
+                                        DDD,
+                                        Numero,
+                                        Pontuacao,
+                                        DataInclusao,
+                                        DataAtualizacao
+                                    )
 Select
-	IdTelefone,
-	IdDevedor,
-	IdOrigem,
-	IdQualificacao,
-	IdPropriedade,
-	DDD,
-	Numero,
-	Pontuacao,
-	DataInclusao,
-	DataAtualizacao
-From
-	misitau.cob.Telefones a
+    a.IdTelefone,
+    a.IdDevedor,
+    a.IdOrigem,
+    a.IdQualificacao,
+    a.IdPropriedade,
+    a.DDD,
+    a.Numero,
+    a.Pontuacao,
+    a.DataInclusao,
+    a.DataAtualizacao
+From cob.Telefones a
 Where
-	Exists (Select 1
-			From TelefonesCTE b
-			Where
-				a.IdTelefone = b.IdTelefone);
+    Exists (Select 1 
+            From #IdsDevedores i 
+            Where 
+                i.IdDevedor = a.IdDevedor);
 
-/* Cria index clusterizado 
-Obs: Este index é criado fora da etapa de index devido a necessidade de performance no comparativo abaixo.
-*/
-Create nonclustered Index IxTelefones on #DadosOrigem (IdTelefone, DataAtualizacao);
-
-Insert into #Telefones (
-						IdTelefone,
-						IdDevedor,
-						IdOrigem,
-						IdQualificacao,
-						IdPropriedade,
-						DDD,
-						Numero,
-						Pontuacao,
-						DataInclusao,
-						DataAtualizacao
-						)
-Select
-	IdTelefone,
-	IdDevedor,
-	IdOrigem,
-	IdQualificacao,
-	IdPropriedade,
-	DDD,
-	Numero,
-	Pontuacao,
-	DataInclusao,
-	DataAtualizacao
-From
-	#DadosOrigem a
-Where
-	not exists (Select 1
-					From misitau.dbo.Telefones b
-					Where 
-						a.IdTelefone = b.IdTelefone
-						and Isnull(a.DataAtualizacao,'1900-01-01') = Isnull(b.DataAtualizacao,'1900-01-01'));
-
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem = @@Rowcount;
 
 ------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxTelefones on #Telefones (IdTelefone);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgTelefones on #Telefones (IdTelefone);
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
+
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.IdDevedor = s.IdDevedor,
+    d.IdOrigem = s.IdOrigem,
+    d.IdQualificacao = s.IdQualificacao,
+    d.IdPropriedade = s.IdPropriedade,
+    d.DDD = s.DDD,
+    d.Numero = s.Numero,
+    d.Pontuacao = s.Pontuacao,
+    d.DataInclusao = s.DataInclusao,
+    d.DataAtualizacao = s.DataAtualizacao
+From dbo.Telefones d
+Inner join #Telefones s on s.IdTelefone = d.IdTelefone
+Where
+    Exists (Select s.IdDevedor, s.IdOrigem, s.IdQualificacao, s.IdPropriedade, s.DDD, s.Numero, s.Pontuacao, s.DataInclusao, s.DataAtualizacao
+            Except
+            Select d.IdDevedor, d.IdOrigem, d.IdQualificacao, d.IdPropriedade, d.DDD, d.Numero, d.Pontuacao, d.DataInclusao, d.DataAtualizacao);
+
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere telefones novos
 
 Insert into misitau.dbo.Telefones (
 								   IdTelefone,
@@ -235,96 +204,89 @@ Where
 
 Set @LinhasInseridas = @@RowCount;
 
-------------------------------> Atualizacao de dados
+--- | Remove telefones que saíram do conjunto (devedor sem parcela aberta ou telefone excluído na origem)
 
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
-
-Update a
-Set a.DataAtualizacao = b.DataAtualizacao,
-	a.Pontuacao = b.Pontuacao
-From misitau.dbo.Telefones a
-inner join #Telefones b on a.IdTelefone = b.IdTelefone
+Delete d
+From dbo.Telefones d
 Where
-	not exists (Select 1
-				From misitau.dbo.Telefones c
-				Where 
-					a.IdTelefone = c.IdTelefone
-					and a.DataAtualizacao = b.DataAtualizacao);
+    Not exists (Select 1 
+                From #Telefones s 
+                Where 
+                    s.IdTelefone = d.IdTelefone);
 
-Set @LinhasAtualizadas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + @LinhasAtualizadas;
+Set @LinhasRemovidas = @@Rowcount;
 
-Set @MediaUltimasExecucoes = (Select 
-                                avg (LinhasTotaisDestino)
-                              From (Select top 10
-                                        LinhasTotaisDestino
-                                    From misitau.log.ControleVolumes With(nolock)
-                                    Where   
-                                        NomeTabelaDestino = 'dbo.Telefones'
-                                    Order by
-                                        IdControleVolume desc) a);
+--- | Atualiza controle de carga na mesma transação
 
-Set @MediaVolumetria = (Select
-							avg (LinhasTotaisDestino)
-						From (Select
-								Max(LinhasTotaisDestino) as LinhasTotaisDestino
-							  From
-								misitau.log.ControleVolumes With(nolock)
-							  Where
-								NomeTabelaDestino = 'dbo.Telefones'
-							  Group by
-								Convert(date, DataExecucao)) a);
+Update etl.ControleCarga
+Set DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
 
-If @LinhasTotaisDestino > @MediaUltimasExecucoes and @LinhasTotaisDestino >= @MediaVolumetria * 0.75
-Begin
-    Update Statistics misitau.dbo.Telefones With Sample 10 Percent;
-End;
+Commit Transaction;
 
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+------------------------------> Atualizacao de estatisticas
 
-/* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Set @Etapa = 'Atualizacao de estatisticas';
+
+/* Atualiza quando a modificação acumulada desde a última atualização passa de 10% das linhas */
+If Exists (Select 1
+           From sys.stats a
+           Cross apply sys.dm_db_stats_properties(a.object_id, a.stats_id) b
+           Where
+               a.object_id = Object_id(@NomeTabela)
+               and b.modification_counter >= b.rows * 0.10)
+    Update statistics dbo.Telefones With sample 10 percent;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria controles de log (LinhasDescartadas registra os telefones removidos do conjunto) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
     @NomeTabelaOrigem = 'cob.Telefones',
-    @NomeTabelaDestino = 'dbo.Telefones',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasRemovidas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

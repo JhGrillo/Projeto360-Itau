@@ -1,10 +1,18 @@
-Create or Alter procedure dbo.ProcTiposOcorrencias as
+/****** Object:  StoredProcedure [dbo].[ProcTiposOcorrencias]    Script Date: 14/12/2026 13:10:38 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   procedure [dbo].[ProcTiposOcorrencias] as
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcTiposOcorrencias
+    Origem: glo.TiposOcorrencias
+    Destino: dbo.TiposOcorrencias
+    Estratégia: Completa (tabela de domínio pequena): lê toda a origem e faz upsert por chave
     DataCriação: 24/07/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização:
@@ -15,46 +23,44 @@ Create or Alter procedure dbo.ProcTiposOcorrencias as
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
-Set nocount on;
+Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcTiposOcorrencias',
-    @Etapa varchar(100) = 'Inicio',
-    @IdTipoOcorrencia int,
-    @IdExecucao int,
-    @LinhasOrigem int,
-    @LinhasInseridas int,
-    @LinhasAtualizadas int,
-    @LinhasTotaisDestino int,
-    @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-    @DataHoraFim datetime,
-    @MensagemErro varchar(max),
-    @NumeroErro int,
-    @LinhaErro int;
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.TiposOcorrencias',
+        @Etapa varchar(100) = 'Inicio',
+        @IdExecucao int,
+        @UltimoId bigint = 0,
+        @NovoUltimoId bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
+        @MensagemErro varchar(max),
+        @NumeroErro int,
+        @LinhaErro int;
 
 /* Inicia o controle de logs */
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin try
 
-------------------------------> Criacao das tabelas temporarias
+------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Tipo ocorrências
-
-If Object_id('Tempdb..#TiposOcorrencias') Is not null Drop table #TiposOcorrencias;
+Drop table if exists #TiposOcorrencias;
 Create table #TiposOcorrencias (
     IdTipoOcorrencia smallint,
-    IdTipoOcorrenciaReferencia smallint,
     IdSegmentacao char(1),
     CodigoOcorrencia varchar(32),
     TipoOcorrencia varchar(64),
-    Agendamento char(1),
     DataComplementar char(1),
     ExigeComplemento char(1),
     Sistema char(1),
@@ -65,57 +71,77 @@ Create table #TiposOcorrencias (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
-Set @IdTipoOcorrencia = (Select Max(IdTipoOcorrencia) From misitau.dbo.TiposOcorrencias With(nolock));
-
-Insert into #TiposOcorrencias (
-                            IdTipoOcorrencia,
-                            IdTipoOcorrenciaReferencia,
-                            IdSegmentacao,
-                            CodigoOcorrencia,
-                            TipoOcorrencia,
-                            Agendamento,
-                            DataComplementar,
-                            ExigeComplemento,
-                            Sistema,
-                            IdClassificacao
-                            )
+--- | Tabela de domínio: leitura completa (volume pequeno, pega também alterações de descrição)
+Insert into #TiposOcorrencias With(Tablock) (
+                                            IdTipoOcorrencia,
+                                            IdSegmentacao,
+                                            CodigoOcorrencia,
+                                            TipoOcorrencia,
+                                            DataComplementar,
+                                            ExigeComplemento,
+                                            Sistema,
+                                            IdClassificacao
+                                           )
 Select
-    IdTipoOcorrencia,
-    IdTipoOcorrenciaReferencia,
-    IdSegmentacao,
-    CodigoOcorrencia,
-    TipoOcorrencia,
-    Agendamento,
-    DataComplementar,
-    ExigeComplemento,
-    Sistema,
-    IdClassificacao
-From misitau.glo.TiposOcorrencias
+    a.IdTipoOcorrencia,
+    a.IdSegmentacao,
+    a.CodigoOcorrencia,
+    a.TipoOcorrencia,
+    a.DataComplementar,
+    a.ExigeComplemento,
+    a.Sistema,
+    a.IdClassificacao
+From glo.TiposOcorrencias a
 Where
-    IdTipoOcorrencia > isnull(@IdTipoOcorrencia, 0);
+    1 = 1;
 
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem += @@Rowcount;
 
-------------------------------> Criacao de indices
+------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxTiposOcorrencias on #TiposOcorrencias (IdTipoOcorrencia);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgTiposOcorrencias on #TiposOcorrencias (IdTipoOcorrencia);
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Set @NovoUltimoId = null;
+
+Set @NovaUltimaData = null;
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
+
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update a
+Set a.IdSegmentacao = b.IdSegmentacao,
+    a.CodigoOcorrencia = b.CodigoOcorrencia,
+    a.TipoOcorrencia = b.TipoOcorrencia,
+    a.DataComplementar = b.DataComplementar,
+    a.ExigeComplemento = b.ExigeComplemento,
+    a.Sistema = b.Sistema,
+    a.IdClassificacao = b.IdClassificacao
+From dbo.TiposOcorrencias a
+Inner join #TiposOcorrencias b on b.IdTipoOcorrencia = a.IdTipoOcorrencia
+Where
+    Exists (Select b.CodigoOcorrencia, b.TipoOcorrencia, b.Sistema, b.IdClassificacao
+            Except
+            Select a.CodigoOcorrencia, a.TipoOcorrencia, a.Sistema, a.IdClassificacao);
+
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere registros novos
 
 Insert into misitau.dbo.TiposOcorrencias (
                                     IdTipoOcorrencia,
-                                    IdTipoOcorrenciaReferencia,
                                     IdSegmentacao,
                                     CodigoOcorrencia,
                                     TipoOcorrencia,
-                                    Agendamento,
                                     DataComplementar,
                                     ExigeComplemento,
                                     Sistema,
@@ -123,11 +149,9 @@ Insert into misitau.dbo.TiposOcorrencias (
                                     )
 Select
     IdTipoOcorrencia,
-    IdTipoOcorrenciaReferencia,
     IdSegmentacao,
     CodigoOcorrencia,
     TipoOcorrencia,
-    Agendamento,
     DataComplementar,
     ExigeComplemento,
     Sistema,
@@ -140,50 +164,73 @@ Where
                     a.IdTipoOcorrencia = b.IdTipoOcorrencia);
 
 Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
+
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'oco.TiposOcorrencias',
-    @NomeTabelaDestino = 'dbo.TiposOcorrencias',
+    @NomeTabelaOrigem = 'glo.TiposOcorrencias',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

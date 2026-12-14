@@ -1,53 +1,84 @@
-Create or Alter Procedure dbo.ProcPropensao as 
+/****** Object:  StoredProcedure [dbo].[ProcPropensao]    Script Date: 14/12/2026 13:08:40 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [dbo].[ProcPropensao] 
+    @DataReprocessamento datetime2(3) = null  /* opcional: força releitura a partir desta data */ 
+as
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcPropensao
+    Origem: cli.Propensao
+    Destino: dbo.Propensao
+    Estratégia: Incremental: novos por chave (> UltimoId) + alterados por DataAtualizacao (>= watermark - margem), upsert
     DataCriação: 31/07/2026
     Criado por: João Henrique Cavalheiro Grillo
-    DataAtualização: 02/10/2026
-    Atualizado por: Leonardo Matheus Talarico
+    DataAtualização:
+    Atualizado por:
 
     Descrição atualização: (Data, Atualizado por, Descrição, git)
-
-    02/10/2026 Leonardo Matheus Talarico: Foi adicionado dentro do codigo um trecho que verificará a média da volumetria das últimas atualizações e
-    também a máxima volumetria dos ultimos 3 meses diariamente. Caso a quantidade de Linhas atualizadas e inseridas na tabela final for maior que
-    as atualizações recentes e também maior que 75% do que a média histórica, é lido somente 10% da tabela de destino e é recalculado a distribuição
-    dos dados ao atualizar as métricas do otimizador de consultas
 */
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set nocount on;
 
-Declare @NomeProcedure varchar(128) = 'ProcPropensao',
-    @Etapa varchar(100) = 'Inicio',
-    @IdPropensao int,
-    @UltimaAtualizacao datetime,
-    @IdExecucao int,
-    @MediaUltimasExecucoes int,
-    @MediaVolumetria int,
-    @LinhasOrigem int,
-    @LinhasInseridas int,
-    @LinhasAtualizadas int,
-    @LinhasTotaisDestino int,
-    @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-    @DataHoraFim datetime,
-    @MensagemErro varchar(max),
-    @NumeroErro int,
-    @LinhaErro int;
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Propensao',
+        @Etapa varchar(100) = 'Inicio',
+        @IdExecucao int,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @UltimoId bigint,
+        @NovoUltimoId bigint,
+        @IdOrfaoMin bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @DataInicioCarga date,
+        @DiasReprocessamento smallint,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
+        @MensagemErro varchar(max),
+        @NumeroErro int,
+        @LinhaErro int;
 
 /* Inicia o controle de logs */
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT
+    @IdExecucao = @IdExecucao Output;
 
 Begin try
+
+------------------------------> Leitura do controle de carga
+
+Set @Etapa = 'Leitura do controle de carga';
+
+Select
+    @UltimoId = Isnull(UltimoId, 0),
+    @UltimaData = Coalesce(@DataReprocessamento, Dateadd(minute, -MargemMinutos, UltimaDataAtualizacao), DataInicioCarga),
+    @DataInicioCarga = DataInicioCarga,
+    @DiasReprocessamento = DiasReprocessamento
+From etl.ControleCarga
+Where
+    NomeTabela = @NomeTabela;
+
+If @@Rowcount = 0
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Destino vazio (primeira carga, truncate manual ou expurgo) => recomeça do zero */
+If Not exists (Select 1 From dbo.Propensao)
+Begin
+    Set @UltimoId = 0;
+    Set @UltimaData = Coalesce(@DataReprocessamento, @DataInicioCarga);
+End;
+
 ------------------------------> Criacao das tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
@@ -66,25 +97,13 @@ Create table #Propensao (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere devedores novos ou atualizados
-
-Set @IdPropensao = (Select Max(IdPropensao) From misitau.dbo.Propensao With(nolock));
-Set @UltimaAtualizacao = (Select 
-                            Case
-                                when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day,-2,Convert(date,DataHoraInicio)))
-                                else Max(Convert(date,DataHoraInicio - 1))
-                            end
-                          From misitau.[log].ControleExecucoes
-                          Where
-                            NomeProcedure = 'ProcPropensao'
-                            and StatusExecucao = 'Concluida');
-
-Insert into #Propensao (
-                    IdPropensao,
-                    IdTitulo,
-                    Cluster,
-                    DataAtualizacao
-                    )
+--- | Registros novos (chave maior que a última carregada)
+Insert into #Propensao With(Tablock)(
+                                     IdPropensao,
+                                     IdTitulo,
+                                     Cluster,
+                                     DataAtualizacao
+                                    )
 Select
     IdPropensao,
     IdTitulo,
@@ -92,35 +111,83 @@ Select
     DataAtualizacao
 From misitau.cli.Propensao a
 Where
-    (IdPropensao > Isnull(@IdPropensao,0)
-    or DataAtualizacao >= @UltimaAtualizacao)
-    and Not exists (Select 1
-                    From misitau.dbo.Propensao b With(nolock)
-                    Where
-                        a.IdPropensao = b.IdPropensao
-                        and Isnull(a.DataAtualizacao,'1900-01-01') = Isnull(b.DataAtualizacao,'1900-01-01'));
+    a.IdPropensao > @UltimoId;
 
-Set @LinhasOrigem = @@RowCount;
+If @UltimaData is not null
+Begin
 
-------------------------------> Criacao de indices
+    --- | Registros já carregados que foram alterados na origem
+    Insert into #Propensao With(Tablock) (
+                                          IdPropensao,
+                                          IdTitulo,
+                                          Cluster,
+                                          DataAtualizacao
+                                         )
+    Select
+        IdPropensao,
+        IdTitulo,
+        Cluster,
+        DataAtualizacao
+    From cli.Propensao a
+    Where
+        a.DataAtualizacao >= @UltimaData
+        and a.IdPropensao <= @UltimoId;
+
+    Set @LinhasOrigem += @@Rowcount;
+
+End;
+
+------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxEscob on #Propensao (IdPropensao);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgPropensao on #Propensao (IdPropensao);
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Select 
+    @NovoUltimoId = Max(IdPropensao) 
+From #Propensao;
+
+If @IdOrfaoMin is not null and @IdOrfaoMin - 1 < Isnull(@NovoUltimoId, @IdOrfaoMin)
+    Set @NovoUltimoId = @IdOrfaoMin - 1;
+
+Select 
+    @NovaUltimaData = Max(DataAtualizacao)
+From #Propensao
+Where
+    DataAtualizacao <= Dateadd(day, 1, @Agora); /* ignora datas futuras inválidas */
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
+
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.IdTitulo = s.IdTitulo,
+    d.Cluster = s.Cluster,
+    d.DataAtualizacao = s.DataAtualizacao
+From dbo.Propensao d
+Inner join #Propensao s on s.IdPropensao = d.IdPropensao
+Where
+    Exists (Select s.IdPropensao, s.IdTitulo, s.Cluster, s.DataAtualizacao
+            Except
+            Select d.IdPropensao, d.IdTitulo, d.Cluster, d.DataAtualizacao);
+
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere registros novos
 
 Insert into misitau.dbo.Propensao (
-                                IdPropensao,
-                                IdTitulo,
-                                Cluster,
-                                DataAtualizacao
-                                )
+                                    IdPropensao,
+                                    IdTitulo,
+                                    Cluster,
+                                    DataAtualizacao
+                                  )
 Select distinct
     IdPropensao,
     IdTitulo,
@@ -135,92 +202,85 @@ Where
 
 Set @LinhasInseridas = @@RowCount;
 
-------------------------------> Atualizacao de dados
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
 
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
-
-Update a
-Set a.Cluster = b.Cluster,
-    a.DataAtualizacao = b.DataAtualizacao
-From misitau.dbo.Propensao a With(nolock)
-Inner join #Propensao b With(nolock) on a.IdPropensao = b.IdPropensao
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
 Where
-    Isnull(a.DataAtualizacao,'1900-01-01') <> Isnull(b.DataAtualizacao,'1900-01-01');
+    NomeTabela = @NomeTabela;
 
-Set @LinhasAtualizadas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + @LinhasAtualizadas;
+Commit Transaction;
 
-Set @MediaUltimasExecucoes = (Select 
-                                avg (LinhasTotaisDestino)
-                              From (Select top 10
-                                        LinhasTotaisDestino
-                                    From misitau.log.ControleVolumes With(nolock)
-                                    Where   
-                                        NomeTabelaDestino = 'dbo.Propensao'
-                                    Order by
-                                        IdControleVolume desc) a);
+------------------------------> Atualizacao de estatisticas
 
-Set @MediaVolumetria = (Select
-                            avg (LinhasTotaisDestino)
-                        From (Select
-                                Max(LinhasTotaisDestino) as LinhasTotaisDestino
-                              From
-                                misitau.log.ControleVolumes With(nolock)
-                              Where
-                                NomeTabelaDestino = 'dbo.Propensao'
-                              Group by
-                                Convert(date, DataExecucao)) a);
+Set @Etapa = 'Atualizacao de estatisticas';
 
-If @LinhasTotaisDestino > @MediaUltimasExecucoes and @LinhasTotaisDestino >= @MediaVolumetria * 0.75
-Begin
-    Update Statistics misitau.dbo.Propensao With Sample 10 Percent;
-End;
+/* Atualiza quando a modificação acumulada passa de 10% das linhas */
+If Exists (Select 1
+           From sys.stats a
+           Cross apply sys.dm_db_stats_properties(a.object_id, a.stats_id) b
+           Where
+               a.object_id = Object_id(@NomeTabela)
+               and b.modification_counter >= b.rows * 0.10)
+    Update statistics dbo.Propensao With sample 10 percent;
 
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+------------------------------> Controles de log
 
-/* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria controles de log (LinhasDescartadas registra os títulos marcados como retirados) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'cli.Propensao',
-    @NomeTabelaDestino = 'dbo.Propensao',
+    @NomeTabelaOrigem = 'dbo.Propensao',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

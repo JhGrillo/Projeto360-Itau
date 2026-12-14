@@ -18,5 +18,6 @@ Create Table dbDataDwItau.itau.QuartilDia360 (
 	ValorCaixaProjetado money,
 	ValorRegularizacaoProjetado money,
 	IcmProjetadoCaixa float,
-	IcmProjetadoRegularizacao float
+	IcmProjetadoRegularizacao float,
+	Quartil int
 );

@@ -1,10 +1,26 @@
-Create or Alter procedure itau.ProcDiscador360 as
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcDiscador360]    Script Date: 14/12/2026 14:49:27 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER Procedure [itau].[ProcDiscador360] 
+	@DataReprocessamento date = null  /* opcional: reprocessa uma data específica */
+as
 
 ----------------------------> Descrição da procedure
 
 /*
-    Padrão de escrita: PascalCase
-    Nome: ProcDiscador360
+	Padrão de escrita: PascalCase
+	Nome: ProcDiscador360
+	Origem: [172.17.1.115].dbDataStoreHouse.geral.CallDialer, misitau.misitau.dbo.TiposOcorrencias, TiposEventos, itau.OcorrenciasAcordo360
+	Destino: itau.Discador360
+	Estratégia: Incremental do dia (dedup por IdBase + Chave), ligado à foto do dia por CodigoReferencia + CnpjCpf:
+				a chamada vai para todos os títulos do devedor na carteira.
+	Regras:     Atendimento = tabulação (MotivoFinalizacao) reconhecida como ocorrência/evento no mispan
+				CPC         = tabulação com IdClassificacao = 1
+				Acordo      = tabulação cujo CodigoOcorrencia está em itau.OcorrenciasAcordo360
     DataCriação: 07/08/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização: 23/10/2026
@@ -21,33 +37,44 @@ Create or Alter procedure itau.ProcDiscador360 as
 	
 */
 
-----------------------------> Definições de variaveis e controles de ambiente
+------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcDiscador360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.Discador360',
         @Etapa varchar(100) = 'Inicio',
-		@UltimaAtualizacao datetime,
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DataRef date = Coalesce(@DataReprocessamento, Convert(date, Getdate())),
+        @Sql nvarchar(max),
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
 /* Inicia o controle de logs */
-Exec dbDataDwItau.log.ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Validações
+
+Set @Etapa = 'Validacoes';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* As tabelas filhas dependem do IdBase: sem a foto do dia (pan.ProcBase360) não há o que ligar */
+If not exists (Select 1 From itau.Base360 Where Data = @DataRef)
+    Throw 50006, 'itau.Base360 sem foto do dia: execute itau.ProcBase360 antes.', 1;
 
 ------------------------------> Criação de tabelas
 
@@ -146,31 +173,32 @@ Select
 	NumeroContrato
 From itau.Base360 With(nolock)
 Where
-	Data >= Convert(date,Getdate());
+	Data >= @DataRef;
 
 --- | Discador
 
+Set @SQL = N'
 Insert into #Discador (
-				Data,
-				CodigoReferencia,
-				CnpjCpf,
-				NumeroContrato,
-				DDD,
-				Numero,
-				Origem,
-				Classificacao,
-				MotivoFinalizacao,
-				Referencia,
-				Campanha,
-				TipoTelefone,
-				DuracaoChamada,
-				DuracaoFalado,
-				DuracaoTabulando,
-				Chave
-					)
+					   Data,
+					   CodigoReferencia,
+					   CnpjCpf,
+					   NumeroContrato,
+					   DDD,
+					   Numero,
+					   Origem,
+					   Classificacao,
+					   MotivoFinalizacao,
+					   Referencia,
+					   Campanha,
+					   TipoTelefone,
+					   DuracaoChamada,
+					   DuracaoFalado,
+					   DuracaoTabulando,
+					   Chave
+					  )
 Select
 	*
-From OpenQuery([srv-mis],'
+From OpenQuery([srv-mis],''
 Select
 	Inicio_discagem,
 	Cliente,
@@ -190,8 +218,10 @@ Select
 	Itr_key
 From dbDataStoreHouse.geral.CallDialer With(nolock)
 Where
-	Inicio_discagem >= Convert(date,Getdate())
-	and Cliente in (771,777,779,799);');
+	Inicio_discagem >= ''''' + Convert(varchar(10), @DataRef, 23) + N'''''
+	and Cliente in (771,777,779,799);'')';
+
+Exec sp_executesql @Sql;
 
 --- | Discador final
 
@@ -247,6 +277,10 @@ Set @LinhasOrigem = @@RowCount;
 
 --- | Tipos Ocorrências
 
+Set @Etapa = 'Carga tipos';
+
+/* CPC, Atendimento e Acordo vêm do cadastro de tipos de ocorrência e evento do misitau.
+   Acordo: código da ocorrência cadastrado em itau.OcorrenciasAcordo360 (eventos não têm código, nunca marcam acordo) */
 Insert into #TiposOcorrencias
 Select
 	TipoOcorrencia,
@@ -279,29 +313,41 @@ Inner join #TiposOcorrencias b on a.MotivoFinalizacao = b.TipoOcorrencia;
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+/* Chamadas sem título/devedor na foto do dia (CodigoReferencia + CnpjCpf) não geram IdBase */
+Select
+    @LinhasDescartadas = Count(*)
+From #Discador a
+Where
+    Not exists (Select 1
+                From itau.Base360 b
+                Where
+                    b.Data = @DataRef
+                    and b.CodigoReferencia = a.CodigoReferencia
+                    and b.CnpjCpf = a.CnpjCpf);
+
+Begin Transaction;
 
 Insert into dbDataDwItau.itau.Discador360 (
-										IdBase,
-										Data,
-										IdDevedor,
-										IdTitulo,
-										DDD,
-										Numero,
-										Origem,
-										Classificacao,
-										MotivoFinalizacao,
-										Referencia,
-										Campanha,
-										TipoTelefone,
-										DuracaoChamada,
-										DuracaoFalado,
-										DuracaoTabulando,
-										Chave,
-										Atendimento,
-										CPC,
-										Acordo
-										)
+											IdBase,
+											Data,
+											IdDevedor,
+											IdTitulo,
+											DDD,
+											Numero,
+											Origem,
+											Classificacao,
+											MotivoFinalizacao,
+											Referencia,
+											Campanha,
+											TipoTelefone,
+											DuracaoChamada,
+											DuracaoFalado,
+											DuracaoTabulando,
+											Chave,
+											Atendimento,
+											CPC,
+											Acordo
+										   )
 Select
 	IdBase,
 	Data,
@@ -320,8 +366,8 @@ Select
 	DuracaoTabulando,
 	Chave,
 	Atendimento,
-	Acordo,
-	CPC
+	CPC,
+	Acordo
 From #DiscadorFinal a
 Where
 	Not exists (Select 1
@@ -332,49 +378,70 @@ Where
 					and a.Data = b.Data);
 
 Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = isnull(@LinhasInseridas, 0);
-Set @DataHoraFim = Getdate();
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.log.ProcControles
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
+
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case
+                                when @DataRef > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataRef)
+                                else UltimaDataAtualizacao
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'dbDataStoreHouse.geral.CallDialer',
-    @NomeTabelaDestino = 'dbDataDWItau.itau.Discador360',
+    @NomeTabelaOrigem = '[srv-mis].dbDataStoreHouse.geral.CallDialer',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasAtualizadas = @LinhasAtualizadas,
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
-End try
+End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

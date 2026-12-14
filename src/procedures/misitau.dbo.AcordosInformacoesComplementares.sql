@@ -1,10 +1,20 @@
-Create or Alter procedure dbo.ProcAcordosInformacoesComplementares as
+/****** Object:  StoredProcedure [dbo].[ProcAcordosInformacoesComplementares]    Script Date: 14/12/2026 11:56:46 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER procedure [dbo].[ProcAcordosInformacoesComplementares] 
+	@DataReprocessamento datetime2(3) = null  /* opcional: força releitura a partir desta data */
+as
 
 ------------------------------> Descrição da procedure
 
 /*
 	Padrão de escrita: PascalCase
-	Nome: ProcAcordosInformacoesComplementares
+    Nome: ProcAcordosInformacoesComplementares
+    Origem: cli.AcordosInformacoesComplementares
+    Destino: dbo.AcordosInformacoesComplementares
+    Estratégia: Incremental: novos por chave (> UltimoId) + alterados por DataAtualizacao (>= watermark - margem), upsert
 	DataCriação: 27/07/2026
 	Criado por: João Henrique Cavalheiro Grillo
 	DataAtualização: 30/07/2026
@@ -19,58 +29,69 @@ Create or Alter procedure dbo.ProcAcordosInformacoesComplementares as
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcAcordosInformacoesComplementares',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.AcordosInformacoesComplementares',
         @Etapa varchar(100) = 'Inicio',
-		@UltimaAtualizacao datetime,
-		@DataPagamento datetime,
-		@SQLAcordosInformacoesComplementares nvarchar(max),
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+		@DataPagamento datetime,
+        @UltimoId bigint,
+        @NovoUltimoId bigint,
+        @IdOrfaoMin bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @DataInicioCarga date,
+        @DiasReprocessamento smallint,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
 /* Inicia o controle de logs */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Leitura do controle de carga
+
+Set @Etapa = 'Leitura do controle de carga';
+
+Select
+    @UltimoId = Isnull(UltimoId, 0),
+    @UltimaData = Coalesce(@DataReprocessamento, Dateadd(minute, -MargemMinutos, UltimaDataAtualizacao), DataInicioCarga),
+    @DataInicioCarga = DataInicioCarga,
+    @DiasReprocessamento = DiasReprocessamento
+From etl.ControleCarga
+Where
+    NomeTabela = @NomeTabela;
+
+If @@Rowcount = 0
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Destino vazio (primeira carga, truncate manual ou expurgo) => recomeça do zero */
+If Not exists (Select 1 From dbo.AcordosInformacoesComplementares)
+Begin
+    Set @UltimoId = 0;
+    Set @UltimaData = Coalesce(@DataReprocessamento, @DataInicioCarga);
+End;
+
+Set @DataPagamento = Case
+						when Datepart(dw,@UltimaData) = 2 then Convert(date,Dateadd(day,-3,@UltimaData))
+						else Convert(date,Dateadd(day,-1,@UltimaData))
+					 end;
 
 ------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
-
---- | Origem
-
-If Object_id('Tempdb..#DadosOrigem') Is not null Drop table #DadosOrigem;
-Create table #DadosOrigem (
-	IdAcordo int,
-	DataEnvioProposta smalldatetime,
-	ValorContraProposta money,
-	PlanoContraProposta tinyint,
-	DataVencimentoContraProposta date,
-	DataRetorno smalldatetime,
-	IdCampanhaCodigoBarra bigint,
-	IdBoleto int,
-	IdJornada varchar(24),
-	IdSimulacao varchar(24),
-	IdCondicaoGeral varchar(24),
-	IdResumo varchar(24),
-	CodigoAlcada smallint,
-	CodigoBanco varchar(4),
-	NumeroAgencia varchar(5),
-	NumeroConta varchar(20)
-);
 
 --- | Acordos informações complementares
 
@@ -98,38 +119,16 @@ Create table #AcordosInformacoesComplementares (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere novos acordos na tabela de origem
-
-Set @UltimaAtualizacao = (Select 
-							Case
-								when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day,+1,Convert(date,DataHoraInicio)))
-								else Max(Convert(date,DataHoraInicio))
-							end
-						  From misitau.[log].ControleExecucoes a
-						  Inner join (Select
-										Max(IdExecucao) as IdExecucao
-									  From misitau.log.ControleExecucoes
-									  Where
-										NomeProcedure = 'ProcAcordos'
-										and StatusExecucao = 'Concluida') b on a.IdExecucao < b.IdExecucao
-										
-                          Where
-							NomeProcedure = 'ProcAcordos'
-							and StatusExecucao = 'Concluida');
-
-Set @DataPagamento = Case
-						when Datepart(dw,@UltimaAtualizacao) = 2 then Convert(date,Dateadd(day,-3,@UltimaAtualizacao))
-						else Convert(date,Dateadd(day,-1,@UltimaAtualizacao))
-					 end;
+/* Insere novos acordos */
 
 With AcordosCTE as (
 	Select
 		IdAcordo
 	From misitau.cob.Acordos b
 	Where
-		DataInclusao >= @UltimaAtualizacao
-		or DataCancelamento >= @UltimaAtualizacao
-		or DataAprovacaoProposta >= @UltimaAtualizacao
+		DataInclusao >= @UltimaData
+		or DataCancelamento >= @UltimaData
+		or DataAprovacaoProposta >= @UltimaData
 
 	union all
 
@@ -138,58 +137,8 @@ With AcordosCTE as (
 	From misitau.cob.AcordosParcelasPagar b
 	Where
 		b.DataPagamento = @DataPagamento
-		or b.DataVencimento between @UltimaAtualizacao and Convert(date,Dateadd(hour,-3,Getdate()))
+		or b.DataVencimento between @UltimaData and Convert(date,Dateadd(hour,-3,Getdate()))
 ) 
-
-Insert into #DadosOrigem (
-					IdAcordo,
-					DataEnvioProposta,
-					ValorContraProposta,
-					PlanoContraProposta,
-					DataVencimentoContraProposta,
-					DataRetorno,
-					IdCampanhaCodigoBarra,
-					IdBoleto,
-					IdJornada,
-					IdSimulacao,
-					IdCondicaoGeral,
-					IdResumo,
-					CodigoAlcada,
-					CodigoBanco,
-					NumeroAgencia,
-					NumeroConta
-				)
-Select
-	IdAcordo,
-	DataEnvioProposta,
-	ValorContraProposta,
-	PlanoContraProposta,
-	DataVencimentoContraProposta,
-	DataRetorno,
-	IdCampanhaCodigoBarra,
-	IdBoleto,
-	IdJornada,
-	IdSimulacao,
-	IdCondicaoGeral,
-	IdResumo,
-	CodigoAlcada,
-	CodigoBanco,
-	NumeroAgencia,
-	NumeroConta
-From misitau.cli.AcordosInformacoesComplementares a
-Where
-	Exists (Select 1
-			From AcordosCTE b
-			Where
-				a.IdAcordo = b.IdAcordo);
-
-/* Cria index clusterizado 
-Obs: Este index é criado fora da etapa de index devido a necessidade de performance no comparativo abaixo.
-*/
-Create nonclustered Index IxAcordosInformacoesComplementares on #DadosOrigem (IdAcordo);
-
---- | Acordos Informacoes Complementares
-
 Insert into #AcordosInformacoesComplementares (
 												IdAcordo,
 												DataEnvioProposta,
@@ -225,12 +174,12 @@ Select
 	CodigoBanco,
 	NumeroAgencia,
 	NumeroConta
-From #DadosOrigem a
+From misitau.cli.AcordosInformacoesComplementares a
 Where
-	Not exists (Select 1
-				From misitau.dbo.AcordosInformacoesComplementares b With(nolock)
-				Where
-					a.IdAcordo = b.IdAcordo);
+	Exists (Select 1
+			From AcordosCTE b
+			Where
+				a.IdAcordo = b.IdAcordo)
 	
 Set @LinhasOrigem = @@RowCount;
 
@@ -238,32 +187,103 @@ Set @LinhasOrigem = @@RowCount;
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxAcordosInformacoesComplementares on #AcordosInformacoesComplementares (IdAcordo);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgTitulosInformacoesComplementares on #AcordosInformacoesComplementares (IdAcordo);
+
+------------------------------> Tratamento de orfaos (FK)
+
+Set @Etapa = 'Tratamento de orfaos';
+
+/* Registros cujo pai ainda não está no destino ficam para a próxima execução (watermark recua até eles) */
+Select 
+    @IdOrfaoMin = Min(s.IdAcordo)
+From #AcordosInformacoesComplementares s
+Where
+    (s.IdAcordo is not null 
+    and Not exists (Select 1 
+                    From dbo.Acordos p 
+                    Where 
+                        p.IdAcordo = s.IdAcordo));
+
+If @IdOrfaoMin is not null
+Begin
+    Delete s
+    From #AcordosInformacoesComplementares s
+    Where
+        (s.IdAcordo is not null 
+        and Not exists (Select 1 
+                        From dbo.Acordos p 
+                        Where 
+                            p.IdAcordo = s.IdAcordo));
+
+    Set @LinhasDescartadas = @@Rowcount;
+End;
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Select 
+    @NovoUltimoId = Max(IdAcordo) 
+From #AcordosInformacoesComplementares;
+
+If @IdOrfaoMin is not null and @IdOrfaoMin - 1 < Isnull(@NovoUltimoId, @IdOrfaoMin)
+    Set @NovoUltimoId = @IdOrfaoMin - 1;
+
+Set @NovaUltimaData = @UltimaData;
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
+Begin Transaction;
+
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update a
+Set a.DataEnvioProposta = b.DataEnvioProposta,
+	a.ValorContraProposta = b.ValorContraProposta,
+	a.PlanoContraProposta = b.PlanoContraProposta,
+	a.DataVencimentoContraProposta = b.DataVencimentoContraProposta,
+	a.DataRetorno = b.DataRetorno,
+	a.IdCampanhaCodigoBarra = b.IdCampanhaCodigoBarra,
+	a.IdBoleto = b.IdBoleto,
+	a.IdJornada = b.IdJornada,
+	a.IdSimulacao = b.IdSimulacao,
+	a.IdCondicaoGeral = b.IdCondicaoGeral,
+	a.IdResumo = b.IdResumo,
+	a.CodigoAlcada = b.CodigoAlcada,
+	a.CodigoBanco = b.CodigoBanco,
+	a.NumeroAgencia = b.NumeroAgencia,
+	a.NumeroConta = b.NumeroConta
+From misitau.dbo.AcordosInformacoesComplementares a
+Inner join #AcordosInformacoesComplementares b on a.IdAcordo = b.IdAcordo
+Where
+    Exists (Select a.DataEnvioProposta, a.ValorContraProposta, a.PlanoContraProposta, a.DataVencimentoContraProposta, a.DataRetorno, a.IdCampanhaCodigoBarra,
+				   a.IdBoleto, a.IdJornada, a.IdSimulacao, a.IdCondicaoGeral, a.IdResumo, a.CodigoAlcada, a.CodigoBanco, a.NumeroAgencia, a.NumeroConta
+            Except
+            Select b.DataEnvioProposta, b.ValorContraProposta, b.PlanoContraProposta, b.DataVencimentoContraProposta, b.DataRetorno, b.IdCampanhaCodigoBarra,
+				   b.IdBoleto, b.IdJornada, b.IdSimulacao, b.IdCondicaoGeral, b.IdResumo, b.CodigoAlcada, b.CodigoBanco, b.NumeroAgencia, b.NumeroConta);
+
+Set @LinhasAtualizadas = @@Rowcount;
+
 --- | Tabela fisica
 
 Insert into misitau.dbo.AcordosInformacoesComplementares (
-														IdAcordo,
-														DataEnvioProposta,
-														ValorContraProposta,
-														PlanoContraProposta,
-														DataVencimentoContraProposta,
-														DataRetorno,
-														IdCampanhaCodigoBarra,
-														IdBoleto,
-														IdJornada,
-														IdSimulacao,
-														IdCondicaoGeral,
-														IdResumo,
-														CodigoAlcada,
-														CodigoBanco,
-														NumeroAgencia,
-														NumeroConta
+														 IdAcordo,
+														 DataEnvioProposta,
+														 ValorContraProposta,
+														 PlanoContraProposta,
+														 DataVencimentoContraProposta,
+														 DataRetorno,
+														 IdCampanhaCodigoBarra,
+														 IdBoleto,
+														 IdJornada,
+														 IdSimulacao,
+														 IdCondicaoGeral,
+														 IdResumo,
+														 CodigoAlcada,
+														 CodigoBanco,
+														 NumeroAgencia,
+														 NumeroConta
 														)
 Select distinct
 	IdAcordo,
@@ -290,50 +310,73 @@ Where
 					a.IdAcordo = b.IdAcordo);
 
 Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
+
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
     @NomeTabelaOrigem = 'cli.AcordosInformacoesComplementares',
-    @NomeTabelaDestino = 'dbo.AcordosInformacoesComplementares',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

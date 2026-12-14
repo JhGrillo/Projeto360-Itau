@@ -1,10 +1,18 @@
-Create or Alter Procedure dbo.ProcProdutos as 
+/****** Object:  StoredProcedure [dbo].[ProcProdutos]    Script Date: 14/12/2026 13:08:16 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [dbo].[ProcProdutos] as 
 
 ------------------------------> Descrição da procedure
 
 /*
     Padrão de escrita: PascalCase
     Nome: ProcProdutos
+    Origem: glo.Produtos
+    Destino: dbo.Produtos
+    Estratégia: Completa (tabela de domínio pequena): lê toda a origem e faz upsert por chave
     DataCriação: 24/07/2026
     Criado por: Leonardo Matheus talarico
     DataAtualização: 02/10/2026
@@ -16,24 +24,25 @@ Create or Alter Procedure dbo.ProcProdutos as
     também a máxima volumetria dos ultimos 3 meses diariamente. Caso a quantidade de Linhas atualizadas e inseridas na tabela final for maior que
     as atualizações recentes e também maior que 75% do que a média histórica, é lido somente 10% da tabela de destino e é recalculado a distribuição
     dos dados ao atualizar as métricas do otimizador de consultas
-    
 */
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
-Set nocount on;
+Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcProdutos',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.Produtos',
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-        @MediaUltimasExecucoes int,
-        @MediaVolumetria int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @UltimoId bigint = 0,
+        @NovoUltimoId bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
@@ -42,19 +51,16 @@ Declare @NomeProcedure varchar(128) = 'ProcProdutos',
 Exec misitau.[log].ProcControles
      @TipoLog = 'Execucao',
      @NomeProcedure = @NomeProcedure,
-     @DataHoraInicio = @DataHoraInicio,
      @StatusExecucao = 'Executando',
-     @IdExecucao = @IdExecucao OUTPUT
+     @IdExecucao = @IdExecucao Output;
 
 Begin try
 
-------------------------------> Criacao das tabelas temporarias
+------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Tipo ocorrências
-
-If Object_id('Tempdb..#Produtos') Is not null Drop table #Produtos;
+Drop table if exists #Produtos;
 Create table #Produtos (
     IdProduto int,
     Produto varchar(64),
@@ -65,125 +71,142 @@ Create table #Produtos (
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
-Declare @IdProduto int = (Select Max(IdProduto) From misitau.dbo.Produtos With(nolock));
-
-Insert into #Produtos (
-                       IdProduto,
-                       Produto,
-                       CodigoReferencia
-                       )
+--- | Tabela de domínio: leitura completa (volume pequeno, pega também alterações de descrição)
+Insert into #Produtos With(Tablock) (
+                                        IdProduto,
+                                        Produto,
+                                        CodigoReferencia
+                                    )
 Select
-    IdProduto,
-    Produto,
-    CodigoReferencia
-From misitau.glo.Produtos
+    a.IdProduto,
+    a.Produto,
+    a.CodigoReferencia
+From glo.Produtos a
 Where
-    IdProduto > isnull(@IdProduto, 0);
+    1 = 1;
 
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem += @@Rowcount;
 
-------------------------------> Criacao de indices
+------------------------------> Criacao de índices
 
 Set @Etapa = 'Criacao de indices';
 
-/* Cria index não clusterizado */
-Create nonclustered index IxProdutos on #Produtos (IdProduto);
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgProdutos on #Produtos (IdProduto);
 
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Set @NovoUltimoId = null;
+
+
+Set @NovaUltimaData = null;
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction;
 
-Insert into misitau.dbo.Produtos (
-                                IdProduto,
-                                Produto,
-                                CodigoReferencia
-                                )
-Select
-    IdProduto,
-    Produto,
-    CodigoReferencia
-From #Produtos a With(nolock)
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.Produto = s.Produto,
+    d.CodigoReferencia = s.CodigoReferencia
+From dbo.Produtos d
+Inner join #Produtos s on s.IdProduto = d.IdProduto
 Where
-    Not exists (Select 1
-                From misitau.dbo.Produtos b With(nolock)
-                Where
-                    a.IdProduto = b.IdProduto);
+    Exists (Select s.Produto, s.CodigoReferencia
+            Except
+            Select d.Produto, d.CodigoReferencia);
 
-Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
+Set @LinhasAtualizadas = @@Rowcount;
 
-Set @MediaUltimasExecucoes = (Select 
-                                avg (LinhasTotaisDestino)
-                              From (Select top 10
-                                        LinhasTotaisDestino
-                                    From misitau.log.ControleVolumes With(nolock)
-                                    Where   
-                                        NomeTabelaDestino = 'dbo.Produtos'
-                                    Order by
-                                        IdControleVolume desc) a);
+--- | Insere registros novos
 
-Set @MediaVolumetria = (Select
-                            avg (LinhasTotaisDestino)
-                        From (Select
-                                Max(LinhasTotaisDestino) as LinhasTotaisDestino
-                              From
-                                misitau.log.ControleVolumes With(nolock)
-                              Where
-                                NomeTabelaDestino = 'dbo.Produtos'
-                              Group by
-                                Convert(date, DataExecucao)) a);
+Insert into dbo.Produtos (
+                            IdProduto,
+                            Produto,
+                            CodigoReferencia
+                        )
+Select
+    s.IdProduto,
+    s.Produto,
+    s.CodigoReferencia
+From #Produtos s
+Where
+    Not exists (Select 1 
+                From dbo.Produtos d 
+                Where 
+                    d.IdProduto = s.IdProduto);
 
-If @LinhasTotaisDestino > @MediaUltimasExecucoes and @LinhasTotaisDestino >= @MediaVolumetria * 0.75
-Begin
-    Update Statistics misitau.dbo.Produtos With Sample 10 Percent;
-End;
+Set @LinhasInseridas = @@Rowcount;
 
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
+
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
-     @TipoLog = 'Volumetria',
-     @IdExecucao = @IdExecucao,
-     @NomeTabelaOrigem = 'glo.Produtos',
-     @NomeTabelaDestino = 'dbo.Produtos',
-     @LinhasOrigem = @LinhasOrigem,
-     @LinhasInseridas = @LinhasInseridas,
-     @LinhasAtualizadas = @LinhasAtualizadas,
-     @LinhasTotaisDestino = @LinhasTotaisDestino;
+Exec log.ProcControles
+    @TipoLog = 'Volumetria',
+    @IdExecucao = @IdExecucao,
+    @NomeTabelaOrigem = 'glo.Produtos',
+    @NomeTabelaDestino = @NomeTabela,
+    @LinhasOrigem = @LinhasOrigem,
+    @LinhasInseridas = @LinhasInseridas,
+    @LinhasAtualizadas = @LinhasAtualizadas,
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
-     @TipoLog = 'Atualizacao',
-     @IdExecucao = @IdExecucao,
-     @DataHoraFim = @DataHoraFim,
-     @StatusExecucao = 'Concluida';
+Exec log.ProcControles
+    @TipoLog = 'Atualizacao',
+    @IdExecucao = @IdExecucao,
+    @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-     @TipoLog = 'Atualizacao',
-     @IdExecucao = @IdExecucao,
-     @DataHoraFim = @DataHoraFim,
-     @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-     @TipoLog = 'Erro',
-     @IdExecucao = @IdExecucao,
-     @NomeProcedure = @NomeProcedure,
-     @MensagemErro = @MensagemErro,
-     @NumeroErro = @NumeroErro,
-     @LinhaErro = @LinhaErro,
-     @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

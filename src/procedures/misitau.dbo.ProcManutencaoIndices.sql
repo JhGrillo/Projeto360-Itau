@@ -1,158 +1,173 @@
-Create or Alter procedure [dbo].[ProcManutencaoIndices] as
+/****** Object:  StoredProcedure [dbo].[ProcManutencaoIndices]    Script Date: 14/12/2026 15:03:24 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+
+------------------------------> Procedure de manutenção de índices
+
+/****** Object:  StoredProcedure [dbo].[ProcManutencaoIndices] ******/
+ALTER   procedure [dbo].[ProcManutencaoIndices]
+    @FragmentacaoReorganize decimal(5, 2) = 5.0,
+    @FragmentacaoRebuild decimal(5, 2) = 30.0,
+    @PaginasMinimas int = 1000,                  /* ignora índices pequenos (< ~8MB) */
+    @PercentualModificacaoEstatistica decimal(5, 2) = 5.0
+as
 
 ------------------------------> Descrição da procedure
 
 /*
-	Padrão de escrita: PascalCase
-	Nome: ProcManutencaoIndices
-	DataCriação: 22/07/2026
-	Criado por: João Henrique Cavalheiro Grillo
-	DataAtualização: 06/08/2026
-	Atualizado por: João Henrique Cavalheiro Grillo
+    Padrão de escrita: PascalCase
+    Nome: ProcManutencaoIndices
+    Descrição: reorganiza ou reconstrói índices fragmentados e atualiza estatísticas com muita modificação.
+               Roda em job próprio, fora da janela das cargas (as cópias do dia são truncadas e quase não fragmentam;
+               o foco são as tabelas de histórico: Devedores, Titulos, TitulosInformacoesComplementares, Usuarios).
+    DataCriação: 16/11/2026
+    Criado por: João Henrique Cavalheiro Grillo
+    DataAtualização:
+    Atualizado por:
 
-	Descrição atualização: (Data, Atualizado por, Descrição, git)
-    06/08/2026 João Henrique Cavalheiro Grillo: O processo não estava marcando concluído no log
-    quando não havia nenhuma tabela para fazer manutenção, pois o Exec estava dentro do While contador de tabelas.
-
-	05/10/2026 Leonardo Matheus Talarico: Foi adicionado um Update Statistics Fullscan para as fragmentações maiores que 5.0 e menores que 30.0
-
+    Descrição atualização: (Data, Atualizado por, Descrição, git)
 */
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
 
-Declare @NomeProcedure varchar(128) = 'ProcManutencaoIndices',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @Online bit = Case when Serverproperty('EngineEdition') in (3, 5, 8) then 1 else 0 end, /* Enterprise/Developer, Azure SQL DB, MI */
+        @SchemaTabela sysname,
+        @NomeTabela sysname,
+        @NomeIndex sysname,
+        @NomeEstatistica sysname,
+        @Fragmentacao decimal(5, 2),
+        @Sql nvarchar(max),
         @MensagemErro varchar(max),
         @NumeroErro int,
-        @LinhaErro int,
-        @Contador int,
-        @Id int = 1,
-        @SchemaTabela varchar(64),
-        @NomeTabela varchar(64),
-        @NomeIndex varchar(128),
-        @Fragmentacao decimal(5,2),
-        @SQL nvarchar(max);
-
+        @LinhaErro int;
 
 /* Inicia o controle de logs */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
-
-------------------------------> Criacao de tabelas temporarias
-
-Set @Etapa = 'Criacao das tabelas temporarias';
-
---- | Tabelas
-If Object_id('Tempdb..#Tabelas') Is not null Drop table #Tabelas;
-Create table #Tabelas (
-    IdTabela int identity(1,1),
-    SchemaTabela varchar(128),
-    NomeTabela varchar(128),
-    NomeIndex varchar(128),
-    Fragmentacao decimal(5,2)
-);
-
-------------------------------> Carga das tabelas temporarias
-
-Set @Etapa = 'Carga das tabelas temporarias';
-
---- | Insere as informações de tabelas
-
-Insert into #Tabelas
-Select 
-    b.Name as SchemaTabela,
-    a.Name as NomeTabela,
-    c.Name as NomeIndex,
-    d.avg_fragmentation_in_percent as Fragmentacao
-From sys.tables a With(nolock)
-Inner Join sys.schemas b With(nolock) On a.schema_id = b.schema_id
-Inner Join sys.indexes c With(nolock) On a.object_id = c.object_id
-Cross Apply sys.dm_db_index_physical_stats(db_id(), a.object_id, c.index_id, null, 'Limited') d
-Where 
-    a.is_ms_shipped = 0
-    and c.index_id > 0
-    and d.avg_fragmentation_in_percent >= 5.0
-    and d.page_count > 1000; -- Ignora índices pequenos (< 8MB)
 
 ------------------------------> Manutencao de indices
 
 Set @Etapa = 'Manutencao de indices';
 
-Set @Contador = (Select Count(IdTabela) From #Tabelas);
+Declare Indices cursor local fast_forward for
+    Select
+        b.name,
+        a.name,
+        c.name,
+        d.avg_fragmentation_in_percent
+    From sys.tables a
+    Inner join sys.schemas b on b.schema_id = a.schema_id
+    Inner join sys.indexes c on c.object_id = a.object_id
+    Cross apply sys.dm_db_index_physical_stats(Db_id(), a.object_id, c.index_id, null, 'LIMITED') d
+    Where
+        a.is_ms_shipped = 0
+        and c.index_id > 0
+        and c.is_disabled = 0
+        and d.alloc_unit_type_desc = 'IN_ROW_DATA'
+        and d.avg_fragmentation_in_percent >= 5
+        and d.page_count > @PaginasMinimas;
 
-While @Id <= @Contador
+Open Indices;
+Fetch next from Indices into @SchemaTabela, @NomeTabela, @NomeIndex, @Fragmentacao;
+
+While @@Fetch_status = 0
 Begin
 
-    Select
-        @SchemaTabela = SchemaTabela,
-        @NomeTabela = NomeTabela,
-        @NomeIndex = NomeIndex,
-        @Fragmentacao = Fragmentacao
-    From #Tabelas
-    Where  
-        IdTabela = @Id;
+    Set @Sql = N'Alter index ' + Quotename(@NomeIndex) + N' on ' + Quotename(@SchemaTabela) + N'.' + Quotename(@NomeTabela)
+             + Case
+                   when @Fragmentacao >= @FragmentacaoRebuild
+                       then N' Rebuild With (Online = ' + Case when @Online = 1 then N'On' else N'Off' end + N', Sort_in_tempdb = On);'
+                   else N' Reorganize;'
+               end;
 
-    If @Fragmentacao >= 30.0
-	Begin
-		Set @SQL = N'Alter Index ' + Quotename(@NomeIndex) + N' On ' + Quotename(@SchemaTabela) + N'.' + Quotename(@NomeTabela) + N' Rebuild With(Online=Off);';
-		Exec sp_executesql @SQL;
-	End
-	Else If @Fragmentacao >= 5.0
-	Begin
-		Set @SQL = N'Alter Index ' + Quotename(@NomeIndex) + N' ON ' + Quotename(@SchemaTabela) + N'.' + Quotename(@NomeTabela) + N' Reorganize;';
-		Exec sp_executesql @SQL;
+    Exec sp_executesql @Sql;
 
-		Set @SQL = N'Update Statistics ' + Quotename(@SchemaTabela) + N'.' + Quotename(@NomeTabela) + N' (' + Quotename(@NomeIndex) + N') With Fullscan;';
-		Exec sp_executesql @SQL;
-	End;
-
-    Set @Id += 1;
+    Fetch next from Indices into @SchemaTabela, @NomeTabela, @NomeIndex, @Fragmentacao;
 
 End;
 
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+Close Indices;
+Deallocate Indices;
+
+------------------------------> Atualizacao de estatisticas
+
+Set @Etapa = 'Atualizacao de estatisticas';
+
+/* Rebuild já atualiza a estatística do índice; aqui pegamos o restante com muita modificação */
+Declare Estatisticas cursor local fast_forward for
+    Select
+        c.name,
+        b.name,
+        a.name
+    From sys.stats a
+    Inner join sys.tables b on b.object_id = a.object_id
+    Inner join sys.schemas c on c.schema_id = b.schema_id
+    Cross apply sys.dm_db_stats_properties(a.object_id, a.stats_id) d
+    Where
+        b.is_ms_shipped = 0
+        and b.type = 'U'
+        and Lower(c.name) <> N'itau'
+        and Object_id(Quotename(c.name) + N'.' + Quotename(b.name)) is not null
+        and Permissions(b.object_id) & 2 = 2
+        and d.modification_counter > 0
+        and d.modification_counter * 100.0 / Nullif(d.rows, 0) >= @PercentualModificacaoEstatistica;
+
+Open Estatisticas;
+Fetch next from Estatisticas into @SchemaTabela, @NomeTabela, @NomeEstatistica;
+
+While @@Fetch_status = 0
+Begin
+
+    Set @Sql = N'Update statistics ' + Quotename(@SchemaTabela) + N'.' + Quotename(@NomeTabela) + N' ' + Quotename(@NomeEstatistica) + N';';
+    Exec sp_executesql @Sql;
+
+    Fetch next from Estatisticas into @SchemaTabela, @NomeTabela, @NomeEstatistica;
+
+End;
+
+Close Estatisticas;
+Deallocate Estatisticas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
-End try
-Begin catch
+End Try
+Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    Throw;
 
 End Catch;

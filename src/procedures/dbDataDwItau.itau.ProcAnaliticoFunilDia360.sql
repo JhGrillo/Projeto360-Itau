@@ -1,10 +1,29 @@
-Create procedure or Alter Procedure itau.ProcAnaliticoFunilDia360 as
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcAnaliticoFunilDia360]    Script Date: 14/12/2026 14:48:04 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [itau].[ProcAnaliticoFunilDia360] 
+	@DataIni date = null,   /* padrão: hoje */
+	@DataFim date = null    /* padrão: hoje */
+as 
 
 ------------------------------> Descrição da procedure
 
 /*
-    Padrão de escrita: PascalCase
-    Nome: ProcAnaliticoFunilDia360
+
+     Padrão de escrita: PascalCase
+	Nome: ProcFunilUnique360
+	Origem: itau.Discador360, itau.DiscadorDigital360, itau.CRM360, itau.Acordos360, itau.Vencimentos360, itau.Acordos360,ìtau.Pagamentos360, itau.BaseMailing360
+	Destino: itau.AnaliticoFunilDia360
+	Estratégia: Racalcula a ultima DataAtualizacao dentro do Controle de cargas.
+	Regras: Contrato = IdDevedor + IdTitulo. Em cada dia, quantos contratos já tiveram a etapa desde o dia 1 do mês.
+			Mailing: contrato conta desde o primeiro dia em que esteve no mailing ou foi trabalhado.
+			Faixas do contrato no mês = maior faixa do mês, na ordem das tabelas de faixas (faixa fora delas fica por último).
+			SaldoVencido = maior SaldoVencido do contrato no mês, a partir da entrada (e do dia de cada evento).  [VALIDAR]
+			Valores de acordo/vencimento/pagamento = acumulado dos valores diários.
     DataCriação: 21/08/2026
     Criado por: João Henrique Cavalheiro Grillo
     DataAtualização: 07/10/2026
@@ -12,46 +31,76 @@ Create procedure or Alter Procedure itau.ProcAnaliticoFunilDia360 as
 
     Descrição atualização: (Data, Atualizado por, Descrição, git)
 
-	07/10/2026 João Henrique Cavalheiro Grillo: 
-	- Implementada regra de execução por horário: antes das 12h processa o dia anterior; após as 12h processa o dia atual.
-	- Adicionados campos de acordo, vencimento e pagamento da 1ª parcela, atendendo à regra de negócio da carteira (WO avalia valor de regularização; Ativo avalia valor da 1ª parcela acordo e valor de regularização).
-	- Refatorada a lógica principal utilizando CROSS APPLY para otimizar o desempenho e melhorar a legibilidade do código.
+	07/10/2026 João Henrique Cavalheiro Grillo: Foi adicionado a validação de horário de execução onde até as 12h será executado 1 dia anterior, após é realizado o processamento
+	do dia atual apenas. Também foi incluído o valor de saldo vencido, valor de acordo, vencimento e pagamento da primeira parcela apenas, por regra de negócio da carteira, pois o WO avaliam o valor
+	de regualizacao, e ativo avaliam o valor da primeira parcela do acordo e valor regularização.
+	E também foi feito uma mudança no código, onde toda lógica foi aplicado no Cross Apply com intuito de melhorar a legibilidade do código.
+
 */
 
 ------------------------------> Definições de variaveis e controles de ambiente
 
-Set Nocount off;
+Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcAnaliticoFunilDia360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.AnaliticoFunilDia360',
         @Etapa varchar(100) = 'Inicio',
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DiasReprocesso int,
+        @ReferenciaSistema varchar(64),
+        @DataFimExclusiva date,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
-        @LinhaErro int,
-		@DataIni datetime,
-		@DataFim datetime;
+        @LinhaErro int;
+
+/* Janela: [@DataIni, @DataFim]. Padrão: últimos N dias (etl.Parametros 'DiasReprocessoResumos') até hoje */
+Select
+    @DiasReprocesso = Try_convert(int, Valor)
+From etl.Parametros
+Where
+    NomeParametro = 'DiasReprocessoResumos';
+
+Select
+    @ReferenciaSistema = Valor
+From etl.Parametros
+Where
+    NomeParametro = 'ReferenciaSistema';
+
+Set @DataFim = Isnull(@DataFim, Convert(date, Getdate()));
+Set @DataIni = Isnull(@DataIni, Dateadd(day, -Isnull(@DiasReprocesso, 3), @DataFim));
+Set @DataFimExclusiva = Dateadd(day, 1, @DataFim);
+Set @ReferenciaSistema = Isnull(@ReferenciaSistema, '000000');
 
 /* Inicia o controle de logs */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Validação do controle de carga
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+If @DataIni > @DataFim
+    Throw 50030, 'Janela inválida: @DataIni maior que @DataFim.', 1;
+
+/* O analítico nasce da foto da Base360: sem a foto do último dia não há o que resumir */
+If not exists (Select 1 From itau.Base360 Where Data = @DataFim)
+    Throw 50006, 'itau.Base360 sem foto do dia: execute itau.ProcBase360 antes.', 1;
 
 --------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
-
---- | Analitico
 
 If Object_id('Tempdb..#Analitico') Is not null Drop table #Analitico;
 Create table #Analitico (
@@ -64,6 +113,7 @@ Create table #Analitico (
 	Cluster varchar(4),
 	FaixaAtraso varchar(32),
 	ValorRegularizacao money,
+	ValorSaldoVencido money,
 	FaixaValor varchar(32),
 	Mailing int,
 	DiscagensDiscador int,
@@ -85,16 +135,6 @@ Create table #Analitico (
 ------------------------------> Carga das tabelas temporarias
 
 Set @Etapa = 'Carga das tabelas temporarias';
-Set @DataIni = (Select
-					Max(Convert(date,Case
-										when Convert(time,Getdate()) <= '12:00' then Dateadd(day,-1,DataHoraFim)
-										else DataHoraFim
-									end))
-					From dbDataDwItau.log.ControleExecucoes With(nolock) 
-					Where 
-						NomeProcedure = 'ProcAnaliticoFunilDia360'
-						and StatusExecucao = 'Concluida');
-Set @DataFim = @DataIni + '23:59';
 
 --- | Analitico
 
@@ -145,6 +185,7 @@ AcordosCTE as (
 	Where
 		Data between @DataIni and @DataFim
 		and NumeroParcela = 1
+		and (DataCancelamento is null or Convert(date,DataCancelamento) > Data)
 	Group by
 		IdBase
 ),
@@ -154,12 +195,17 @@ VencimentosCTE as (
 	Select distinct
 		IdBase,
 		Sum(Valor) as ValorAcordo
-	From dbDataDwItau.itau.Vencimentos360 With(nolock)
+	From dbDataDwItau.itau.Vencimentos360 a With(nolock)
 	Where
 		Data between @DataIni and @DataFim
 		and NumeroParcela = 1
 		and (DataCancelamento is null
-		or Convert(date,DataCancelamento) >= Data)
+		or Convert(date,DataCancelamento) > Data)
+		and Not Exists (Select 1
+					    From dbDataDwItau.itau.Pagamentos360 b
+						Where
+							a.IdAcordo = b.IdAcordo
+							and a.NumeroParcela = b.NumeroParcela)
 	Group by
 		IdBase
 ),
@@ -172,6 +218,7 @@ PagamentosCTE as (
 	From dbDataDwItau.itau.Pagamentos360 With(nolock)
 	Where
 		Data between @DataIni and @DataFim
+		and NumeroParcela = 1
 	Group by
 		IdBase
 ),
@@ -187,7 +234,7 @@ MailingCTE as (
 )
 
 Insert into #Analitico
-Select
+Select distinct
 	Base.Data, 
 	Base.IdDevedor,
 	Base.CodigoReferencia,
@@ -197,6 +244,7 @@ Select
 	Base.Cluster,  
 	Base.FaixaAtraso, 
 	Base.ValorRegularizacao, 
+	Base.SaldoVencido,
 	Base.FaixaValor, 
 	Calculos.Mailing,
 	Discador.DiscagensDiscador,
@@ -234,7 +282,7 @@ Cross Apply(Select
 				Case when Acordos.IdBase is not null then Acordos.ValorAcordo end as ValorAcordo,
 				Case when Acordos.IdBase is not null then Base.ValorRegularizacao end as ValorAcordoRegularizacao,
 				Case when Vencimentos.IdBase is not null or Pagamentos.IdBase is not null then 1 end as Vencimento,
-				Case when Vencimentos.IdBase is not null or Pagamentos.IdBase is not null then Isnull(Vencimentos.ValorAcordo,Pagamentos.ValorPago) end as ValorVencimento,
+				Case when Vencimentos.IdBase is not null or Pagamentos.IdBase is not null then isnull(Vencimentos.ValorAcordo, Pagamentos.ValorPago) end as ValorVencimento,
 				Case when Vencimentos.IdBase is not null or Pagamentos.IdBase is not null then Base.ValorRegularizacao end as ValorVencimentoRegularizacao,
 				Case when Pagamentos.IdBase is not null then 1 end as Pagamento,
 				Case when Pagamentos.IdBase is not null then Pagamentos.ValorPago end  as ValorPagamento,
@@ -248,7 +296,7 @@ Where
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
+Begin Transaction
 
 If Object_id('dbDataDwItau.itau.AnaliticoFunilDia360') is not null Drop table dbDataDwItau.itau.AnaliticoFunilDia360;
 Select
@@ -262,6 +310,7 @@ Select
 	Mailing,
 	Max(FaixaAtraso) as FaixaAtraso,
 	Sum(ValorRegularizacao) as ValorRegularizacao,
+	Sum(ValorSaldoVencido) as ValorSaldoVencido,
 	Max(FaixaValor) as FaixaValor,
 	Sum(Distinct DiscagensDiscador) as DiscagensDiscador,
 	Sum(Distinct DiscagensDigital) as DiscagensDigital,
@@ -289,49 +338,70 @@ Group by
 	Cluster,
 	Mailing;
 
-Set @LinhasTotaisDestino = @LinhasInseridas;
-Set @DataHoraFim = Getdate();
+Set @LinhasInseridas = @@Rowcount;
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.[log].ProcControles
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
+
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case
+                                when @DataFim > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataFim)
+                                else UltimaDataAtualizacao
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaDestino = 'itau.AnaliticoFunilDia360',
+    @NomeTabelaOrigem = 'itau.Base360 + fatos',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
-    @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasAtualizadas = @LinhasAtualizadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

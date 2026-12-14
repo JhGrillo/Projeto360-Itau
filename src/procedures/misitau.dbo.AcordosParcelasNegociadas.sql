@@ -1,4 +1,9 @@
-Create or Alter procedure dbo.ProcAcordosParcelasNegociadas as
+/****** Object:  StoredProcedure [dbo].[ProcAcordosParcelasNegociadas]    Script Date: 14/12/2026 11:56:35 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER   Procedure [dbo].[ProcAcordosParcelasNegociadas] as 
 
 ------------------------------> Descrição da procedure
 
@@ -20,18 +25,22 @@ Create or Alter procedure dbo.ProcAcordosParcelasNegociadas as
 
 Set Nocount On;
 
-Declare @NomeProcedure varchar(128) = 'ProcAcordosParcelasNegociadas',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'dbo.AcordosParcelasNegociadas',
         @Etapa varchar(100) = 'Inicio',
-		@UltimaAtualizacao datetime,
-		@DataPagamento datetime,
-		@SQLAcordosParcelasNegociadas nvarchar(max),
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Dateadd(hour,-3,Getdate()),
-        @DataHoraFim datetime,
+        @Agora datetime2(3) = log.FnDataHoraAtual(),
+        @UltimoId bigint = 0,
+        @NovoUltimoId bigint,
+        @IdOrfaoMin bigint,
+        @UltimaData datetime2(3),
+        @NovaUltimaData datetime2(3),
+        @DataInicioCarga date,
+        @DiasReprocessamento smallint,
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
@@ -40,63 +49,37 @@ Declare @NomeProcedure varchar(128) = 'ProcAcordosParcelasNegociadas',
 Exec misitau.[log].ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
+
+------------------------------> Leitura do controle de carga
+
+Set @Etapa = 'Leitura do controle de carga';
+
+Select
+    @UltimoId = Isnull(UltimoId, 0),
+    @UltimaData = Coalesce(Dateadd(minute, -MargemMinutos, UltimaDataAtualizacao), DataInicioCarga),
+    @DataInicioCarga = DataInicioCarga,
+    @DiasReprocessamento = DiasReprocessamento
+From etl.ControleCarga
+Where
+    NomeTabela = @NomeTabela;
+
+If @@Rowcount = 0
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+/* Destino vazio (primeira carga, truncate manual ou expurgo) => recomeça do zero */
+If Not exists (Select 1 From dbo.AcordosParcelasNegociadas)
+Begin
+    Set @UltimoId = 0;
+    Set @UltimaData = @DataInicioCarga;
+End;
 
 ------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
-
---- | Origem
-
-If Object_id('Tempdb..#DadosOrigem') Is not null Drop table #DadosOrigem;
-Create table #DadosOrigem (
-	IdAcordoParcelaNegociada int,
-	IdAcordo int,
-	IdTitulo int,
-	IdParcela int,
-	FaixaAtraso smallint,
-	ValorPrincipalAtualizado money,
-	ValorPrincipalCampanha money,
-	ValorCobrado money,
-	ValorJurosMoratoriosAtualizado money,
-	ValorJurosMoratoriosCampanha money,
-	ValorJurosMoratoriosCobrado	money,
-	ValorJurosRemuneratoriosAtualizado money,
-	ValorJurosRemuneratoriosCampanha money,
-	ValorJurosRemuneratoriosCobrado money,
-	ValorMultaAtualizado money,
-	ValorMultaCampanha money,
-	ValorMultaCobrado money,
-	ValorHonorariosAtualizado money,
-	ValorHonorariosCampanha money,
-	ValorHonorariosCobrado money,
-	ValorDespesaCobrado money,
-	ValorDescontoCliente money,
-	PercentualPrincipalCampanha float,
-	PercentualPrincipalCobrado float,
-	PercentualMultaPadrao float,
-	PercentualMultaCampanha float,
-	PercentualMultaCobrado float,
-	PercentualJurosRemuneratoriosPadrao float,
-	PercentualJurosRemuneratoriosCampanha float,
-	PercentualJurosRemuneratoriosCobrado float,
-	PercentualHonorariosPadrao float,
-	PercentualHonorariosCampanha float,
-	PercentualHonorariosCobrado float,
-	PercentualJurosMoratoriosPadrao float,
-	PercentualJurosMoratoriosCampanha float,
-	PercentualJurosMoratoriosCobrado float,
-	NumeroParcela smallint,
-	ValorComissaoAssessoria money,
-	DescricaoParcelas varchar(500),
-	PercentualDescontoAutorizado float
-);
-
---- | Acordos parcelas negociadas
 
 If Object_id('Tempdb..#AcordosParcelasNegociadas') Is not null Drop table #AcordosParcelasNegociadas;
 Create table #AcordosParcelasNegociadas (
@@ -104,278 +87,70 @@ Create table #AcordosParcelasNegociadas (
 	IdAcordo int,
 	IdTitulo int,
 	IdParcela int,
-	FaixaAtraso smallint,
-	ValorPrincipalAtualizado money,
-	ValorPrincipalCampanha money,
-	ValorCobrado money,
-	ValorJurosMoratoriosAtualizado money,
-	ValorJurosMoratoriosCampanha money,
-	ValorJurosMoratoriosCobrado	money,
-	ValorJurosRemuneratoriosAtualizado money,
-	ValorJurosRemuneratoriosCampanha money,
-	ValorJurosRemuneratoriosCobrado money,
-	ValorMultaAtualizado money,
-	ValorMultaCampanha money,
-	ValorMultaCobrado money,
 	ValorHonorariosAtualizado money,
 	ValorHonorariosCampanha money,
-	ValorHonorariosCobrado money,
-	ValorDespesaCobrado money,
-	ValorDescontoCliente money,
-	PercentualPrincipalCampanha float,
-	PercentualPrincipalCobrado float,
-	PercentualMultaPadrao float,
-	PercentualMultaCampanha float,
-	PercentualMultaCobrado float,
-	PercentualJurosRemuneratoriosPadrao float,
-	PercentualJurosRemuneratoriosCampanha float,
-	PercentualJurosRemuneratoriosCobrado float,
-	PercentualHonorariosPadrao float,
-	PercentualHonorariosCampanha float,
-	PercentualHonorariosCobrado float,
-	PercentualJurosMoratoriosPadrao float,
-	PercentualJurosMoratoriosCampanha float,
-	PercentualJurosMoratoriosCobrado float,
-	NumeroParcela smallint,
-	ValorComissaoAssessoria money,
-	DescricaoParcelas varchar(32),
-	PercentualDescontoAutorizado float
+	ValorHonorariosCobrado money
 );
+
 ------------------------------> Carga das tabelas temporarias
 
 Set @Etapa = 'Carga das tabelas temporarias';
 
---- | Insere novos acordos na tabela de origem
+/* Cópia do dia: só os acordos que estão em dbo.Acordos (carregada antes, na mesma execução).
+   Relê todas as linhas desses acordos a cada ciclo; o upsert só grava o que mudou. */
+Drop table if exists #IdsAcordos;
+Create table #IdsAcordos (IdAcordo int not null);
 
-Set @UltimaAtualizacao = (Select 
-							Case
-								when Datepart(hour,Max(DataHoraInicio)) >= 22 then Max(Dateadd(day,+1,Convert(date,DataHoraInicio)))
-								else Max(Convert(date,DataHoraInicio))
-							end
-						  From misitau.[log].ControleExecucoes a
-						  Inner join (Select
-										Max(IdExecucao) as IdExecucao
-									  From misitau.log.ControleExecucoes
-									  Where
-										NomeProcedure = 'ProcAcordos'
-										and StatusExecucao = 'Concluida') b on a.IdExecucao < b.IdExecucao
-										
-                          Where
-							NomeProcedure = 'ProcAcordos'
-							and StatusExecucao = 'Concluida');
+Insert into #IdsAcordos With(Tablock) (IdAcordo)
+Select 
+    a.IdAcordo
+From dbo.Acordos a;
 
-Set @DataPagamento = Case
-						when Datepart(dw,@UltimaAtualizacao) = 2 then Convert(date,Dateadd(day,-3,@UltimaAtualizacao))
-						else Convert(date,Dateadd(day,-1,@UltimaAtualizacao))
-					 end;
-
-With AcordosCTE as (
-	Select
-		IdAcordo
-	From misitau.cob.Acordos b
-	Where
-		DataInclusao >= @UltimaAtualizacao
-		or DataCancelamento >= @UltimaAtualizacao
-		or DataAprovacaoProposta >= @UltimaAtualizacao
-
-	union all
-
-	Select
-		IdAcordo
-	From misitau.cob.AcordosParcelasPagar b
-	Where
-		b.DataPagamento = @DataPagamento
-		or b.DataVencimento between @UltimaAtualizacao and Convert(date,Dateadd(hour,-3,Getdate()))
-) 
-
-Insert into #DadosOrigem (
-					IdAcordoParcelaNegociada,
-					IdAcordo,
-					IdTitulo,
-					IdParcela,
-					FaixaAtraso,
-					ValorPrincipalAtualizado,
-					ValorPrincipalCampanha,
-					ValorCobrado,
-					ValorJurosMoratoriosAtualizado,
-					ValorJurosMoratoriosCampanha,
-					ValorJurosMoratoriosCobrado,
-					ValorJurosRemuneratoriosAtualizado,
-					ValorJurosRemuneratoriosCampanha,
-					ValorJurosRemuneratoriosCobrado,
-					ValorMultaAtualizado,
-					ValorMultaCampanha,
-					ValorMultaCobrado,
-					ValorHonorariosAtualizado,
-					ValorHonorariosCampanha,
-					ValorHonorariosCobrado,
-					ValorDespesaCobrado,
-					ValorDescontoCliente,
-					PercentualPrincipalCampanha,
-					PercentualPrincipalCobrado,
-					PercentualMultaPadrao,
-					PercentualMultaCampanha,
-					PercentualMultaCobrado,
-					PercentualJurosRemuneratoriosPadrao,
-					PercentualJurosRemuneratoriosCampanha,
-					PercentualJurosRemuneratoriosCobrado,
-					PercentualHonorariosPadrao,
-					PercentualHonorariosCampanha,
-					PercentualHonorariosCobrado,
-					PercentualJurosMoratoriosPadrao,
-					PercentualJurosMoratoriosCampanha,
-					PercentualJurosMoratoriosCobrado,
-					NumeroParcela,
-					ValorComissaoAssessoria,
-					DescricaoParcelas,
-					PercentualDescontoAutorizado
-				)
-Select
-	IdAcordoParcelaNegociada,
-	IdAcordo,
-	IdTitulo,
-	IdParcela,
-	FaixaAtraso,
-	ValorPrincipalAtualizado,
-	ValorPrincipalCampanha,
-	ValorCobrado,
-	ValorJurosMoratoriosAtualizado,
-	ValorJurosMoratoriosCampanha,
-	ValorJurosMoratoriosCobrado,
-	ValorJurosRemuneratoriosAtualizado,
-	ValorJurosRemuneratoriosCampanha,
-	ValorJurosRemuneratoriosCobrado,
-	ValorMultaAtualizado,
-	ValorMultaCampanha,
-	ValorMultaCobrado,
-	ValorHonorariosAtualizado,
-	ValorHonorariosCampanha,
-	ValorHonorariosCobrado,
-	ValorDespesaCobrado,
-	ValorDescontoCliente,
-	PercentualPrincipalCampanha,
-	PercentualPrincipalCobrado,
-	PercentualMultaPadrao,
-	PercentualMultaCampanha,
-	PercentualMultaCobrado,
-	PercentualJurosRemuneratoriosPadrao,
-	PercentualJurosRemuneratoriosCampanha,
-	PercentualJurosRemuneratoriosCobrado,
-	PercentualHonorariosPadrao,
-	PercentualHonorariosCampanha,
-	PercentualHonorariosCobrado,
-	PercentualJurosMoratoriosPadrao,
-	PercentualJurosMoratoriosCampanha,
-	PercentualJurosMoratoriosCobrado,
-	NumeroParcela,
-	ValorComissaoAssessoria,
-	DescricaoParcelas,
-	PercentualDescontoAutorizado
-From misitau.cob.AcordosParcelasNegociadas a
-Where
-	Exists (Select 1
-			From AcordosCTE b
-			Where
-				a.IdAcordo = b.IdAcordo);
-
-/* Cria index clusterizado 
-Obs: Este index é criado fora da etapa de index devido a necessidade de performance no comparativo abaixo.
-*/
-Create nonclustered Index IxAcordosParcelasNegociadas on #DadosOrigem (IdAcordo);
-
---- | Acordos Parcelas Negociadas
+Create unique clustered index CxIdsAcordos on #IdsAcordos (IdAcordo);
 
 Insert into #AcordosParcelasNegociadas (
 										IdAcordoParcelaNegociada,
 										IdAcordo,
 										IdTitulo,
 										IdParcela,
-										FaixaAtraso,
-										ValorPrincipalAtualizado,
-										ValorPrincipalCampanha,
-										ValorCobrado,
-										ValorJurosMoratoriosAtualizado,
-										ValorJurosMoratoriosCampanha,
-										ValorJurosMoratoriosCobrado,
-										ValorJurosRemuneratoriosAtualizado,
-										ValorJurosRemuneratoriosCampanha,
-										ValorJurosRemuneratoriosCobrado,
-										ValorMultaAtualizado,
-										ValorMultaCampanha,
-										ValorMultaCobrado,
 										ValorHonorariosAtualizado,
 										ValorHonorariosCampanha,
-										ValorHonorariosCobrado,
-										ValorDespesaCobrado,
-										ValorDescontoCliente,
-										PercentualPrincipalCampanha,
-										PercentualPrincipalCobrado,
-										PercentualMultaPadrao,
-										PercentualMultaCampanha,
-										PercentualMultaCobrado,
-										PercentualJurosRemuneratoriosPadrao,
-										PercentualJurosRemuneratoriosCampanha,
-										PercentualJurosRemuneratoriosCobrado,
-										PercentualHonorariosPadrao,
-										PercentualHonorariosCampanha,
-										PercentualHonorariosCobrado,
-										PercentualJurosMoratoriosPadrao,
-										PercentualJurosMoratoriosCampanha,
-										PercentualJurosMoratoriosCobrado,
-										NumeroParcela,
-										ValorComissaoAssessoria,
-										DescricaoParcelas,
-										PercentualDescontoAutorizado
+										ValorHonorariosCobrado
 										)
 Select
 	IdAcordoParcelaNegociada,
 	IdAcordo,
 	IdTitulo,
 	IdParcela,
-	FaixaAtraso,
-	ValorPrincipalAtualizado,
-	ValorPrincipalCampanha,
-	ValorCobrado,
-	ValorJurosMoratoriosAtualizado,
-	ValorJurosMoratoriosCampanha,
-	ValorJurosMoratoriosCobrado,
-	ValorJurosRemuneratoriosAtualizado,
-	ValorJurosRemuneratoriosCampanha,
-	ValorJurosRemuneratoriosCobrado,
-	ValorMultaAtualizado,
-	ValorMultaCampanha,
-	ValorMultaCobrado,
 	ValorHonorariosAtualizado,
 	ValorHonorariosCampanha,
-	ValorHonorariosCobrado,
-	ValorDespesaCobrado,
-	ValorDescontoCliente,
-	PercentualPrincipalCampanha,
-	PercentualPrincipalCobrado,
-	PercentualMultaPadrao,
-	PercentualMultaCampanha,
-	PercentualMultaCobrado,
-	PercentualJurosRemuneratoriosPadrao,
-	PercentualJurosRemuneratoriosCampanha,
-	PercentualJurosRemuneratoriosCobrado,
-	PercentualHonorariosPadrao,
-	PercentualHonorariosCampanha,
-	PercentualHonorariosCobrado,
-	PercentualJurosMoratoriosPadrao,
-	PercentualJurosMoratoriosCampanha,
-	PercentualJurosMoratoriosCobrado,
-	NumeroParcela,
-	ValorComissaoAssessoria,
-	DescricaoParcelas,
-	PercentualDescontoAutorizado
-From #DadosOrigem a
+	ValorHonorariosCobrado
+From misitau.cob.AcordosParcelasNegociadas a
 Where
-	Not exists (Select 1
-				From misitau.dbo.AcordosParcelasNegociadas b With(nolock)
-				Where
-					a.IdAcordo = b.IdAcordo);
+	Exists (Select 1
+			From #IdsAcordos b
+			Where
+				a.IdAcordo = b.IdAcordo);
 
-Set @LinhasOrigem = @@RowCount;
+Set @LinhasOrigem += @@Rowcount;
+
+------------------------------> Criacao de índices
+
+Set @Etapa = 'Criacao de indices';
+
+/* Clusterizado único na chave: acelera o upsert e acusa chave duplicada na origem */
+Create unique clustered index CxStgAcordosParcelasNegociadas on #AcordosParcelasNegociadas (IdAcordoParcelaNegociada);
+
+--- | Calcula watermarks (a partir dos dados lidos, não do relógio)
+
+Select 
+    @NovoUltimoId = Max(IdAcordoParcelaNegociada) 
+From #AcordosParcelasNegociadas;
+
+If @IdOrfaoMin is not null and @IdOrfaoMin - 1 < Isnull(@NovoUltimoId, @IdOrfaoMin)
+    Set @NovoUltimoId = @IdOrfaoMin - 1;
+
+Set @NovaUltimaData = null;
 
 ------------------------------> Criacao de índices
 
@@ -386,143 +161,122 @@ Create nonclustered index IxAcordosParcelasNegociadas on #AcordosParcelasNegocia
 
 ------------------------------> Persistencia final
 
---- | Tabela fisica
+Set @Etapa = 'Persistencia final';
 
-Insert into misitau.dbo.AcordosParcelasNegociadas (
-											IdAcordoParcelaNegociada,
-											IdAcordo,
-											IdTitulo,
-											IdParcela,
-											FaixaAtraso,
-											ValorPrincipalAtualizado,
-											ValorPrincipalCampanha,
-											ValorCobrado,
-											ValorJurosMoratoriosAtualizado,
-											ValorJurosMoratoriosCampanha,
-											ValorJurosMoratoriosCobrado,
-											ValorJurosRemuneratoriosAtualizado,
-											ValorJurosRemuneratoriosCampanha,
-											ValorJurosRemuneratoriosCobrado,
-											ValorMultaAtualizado,
-											ValorMultaCampanha,
-											ValorMultaCobrado,
-											ValorHonorariosAtualizado,
-											ValorHonorariosCampanha,
-											ValorHonorariosCobrado,
-											ValorDespesaCobrado,
-											ValorDescontoCliente,
-											PercentualPrincipalCampanha,
-											PercentualPrincipalCobrado,
-											PercentualMultaPadrao,
-											PercentualMultaCampanha,
-											PercentualMultaCobrado,
-											PercentualJurosRemuneratoriosPadrao,
-											PercentualJurosRemuneratoriosCampanha,
-											PercentualJurosRemuneratoriosCobrado,
-											PercentualHonorariosPadrao,
-											PercentualHonorariosCampanha,
-											PercentualHonorariosCobrado,
-											PercentualJurosMoratoriosPadrao,
-											PercentualJurosMoratoriosCampanha,
-											PercentualJurosMoratoriosCobrado,
-											NumeroParcela,
-											ValorComissaoAssessoria,
-											DescricaoParcelas,
-											PercentualDescontoAutorizado
-											)
-Select distinct
-	IdAcordoParcelaNegociada,
-	IdAcordo,
-	IdTitulo,
-	IdParcela,
-	FaixaAtraso,
-	ValorPrincipalAtualizado,
-	ValorPrincipalCampanha,
-	ValorCobrado,
-	ValorJurosMoratoriosAtualizado,
-	ValorJurosMoratoriosCampanha,
-	ValorJurosMoratoriosCobrado,
-	ValorJurosRemuneratoriosAtualizado,
-	ValorJurosRemuneratoriosCampanha,
-	ValorJurosRemuneratoriosCobrado,
-	ValorMultaAtualizado,
-	ValorMultaCampanha,
-	ValorMultaCobrado,
-	ValorHonorariosAtualizado,
-	ValorHonorariosCampanha,
-	ValorHonorariosCobrado,
-	ValorDespesaCobrado,
-	ValorDescontoCliente,
-	PercentualPrincipalCampanha,
-	PercentualPrincipalCobrado,
-	PercentualMultaPadrao,
-	PercentualMultaCampanha,
-	PercentualMultaCobrado,
-	PercentualJurosRemuneratoriosPadrao,
-	PercentualJurosRemuneratoriosCampanha,
-	PercentualJurosRemuneratoriosCobrado,
-	PercentualHonorariosPadrao,
-	PercentualHonorariosCampanha,
-	PercentualHonorariosCobrado,
-	PercentualJurosMoratoriosPadrao,
-	PercentualJurosMoratoriosCampanha,
-	PercentualJurosMoratoriosCobrado,
-	NumeroParcela,
-	ValorComissaoAssessoria,
-	DescricaoParcelas,
-	PercentualDescontoAutorizado
-From #AcordosParcelasNegociadas a With(nolock)
+Begin Transaction;
+
+--- | Atualiza somente registros que realmente mudaram (Except trata Null corretamente)
+
+Update d
+Set d.IdAcordo = s.IdAcordo,
+    d.IdTitulo = s.IdTitulo,
+    d.IdParcela = s.IdParcela,
+    d.ValorHonorariosAtualizado = s.ValorHonorariosAtualizado,
+    d.ValorHonorariosCampanha = s.ValorHonorariosCampanha,
+    d.ValorHonorariosCobrado = s.ValorHonorariosCobrado
+From dbo.AcordosParcelasNegociadas d
+Inner join #AcordosParcelasNegociadas s on s.IdAcordoParcelaNegociada = d.IdAcordoParcelaNegociada
 Where
-	Not exists (Select 1
-				From misitau.dbo.AcordosParcelasNegociadas b With(nolock)
-				Where
-					a.IdAcordo = b.IdAcordo);
+    Exists (Select s.IdAcordo, s.IdTitulo, s.IdParcela, s.ValorHonorariosAtualizado, s.ValorHonorariosCampanha, s.ValorHonorariosCobrado
+            Except
+            Select d.IdAcordo, d.IdTitulo, d.IdParcela, d.ValorHonorariosAtualizado, d.ValorHonorariosCampanha, d.ValorHonorariosCobrado);
 
-Set @LinhasInseridas = @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas;
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
+Set @LinhasAtualizadas = @@Rowcount;
+
+--- | Insere registros novos
+
+Insert into dbo.AcordosParcelasNegociadas (
+                                            IdAcordoParcelaNegociada,
+                                            IdAcordo,
+                                            IdTitulo,
+                                            IdParcela,
+                                            ValorHonorariosAtualizado,
+                                            ValorHonorariosCampanha,
+                                            ValorHonorariosCobrado
+                                        )
+Select
+    s.IdAcordoParcelaNegociada,
+    s.IdAcordo,
+    s.IdTitulo,
+    s.IdParcela,
+    s.ValorHonorariosAtualizado,
+    s.ValorHonorariosCampanha,
+    s.ValorHonorariosCobrado
+From #AcordosParcelasNegociadas s
+Where
+    Not exists (Select 1 
+                From dbo.AcordosParcelasNegociadas d 
+                Where 
+                    d.IdAcordoParcelaNegociada = s.IdAcordoParcelaNegociada);
+
+Set @LinhasInseridas = @@Rowcount;
+
+--- | Atualiza controle de carga na mesma transação (dado e watermark andam juntos)
+
+Update etl.ControleCarga
+Set UltimoId = Case 
+                when @NovoUltimoId > @UltimoId then @NovoUltimoId 
+                else @UltimoId 
+               end,
+    UltimaDataAtualizacao = Case 
+                                when @NovaUltimaData > Isnull(UltimaDataAtualizacao, '19000101') then @NovaUltimaData 
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = log.FnDataHoraAtual(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
 
 /* Grava volumetria controles de log */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'cli.AcordosInformacoesComplementares',
-    @NomeTabelaDestino = 'dbo.AcordosInformacoesComplementares',
+    @NomeTabelaOrigem = 'cob.AcordosParcelasNegociadas',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
     @LinhasAtualizadas = @LinhasAtualizadas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec misitau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
 End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line();
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Dateadd(hour,-3,Getdate());
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec misitau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o Job/orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;

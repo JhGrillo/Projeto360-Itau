@@ -1,11 +1,11 @@
 Create table misitau.dbo.Base (
-    CodigoReferencia smallint,
+    CodigoReferencia smallint NULL,
     Carteira varchar(64),
     Produto varchar(64),
     Cluster varchar(4),
-    IdDevedor int,
+    IdDevedor int NOT NULL,
     CnpjCpf varchar(14),
-    IdTitulo int,
+    IdTitulo int NOT NULL,
     NumeroContrato varchar(32),
     RazaoSocialNome varchar(128),
     Plano smallint,
@@ -16,5 +16,8 @@ Create table misitau.dbo.Base (
     SaldoVencido money,
     ValorRegularizacao money,
     AreaNegocio varchar(2),
+    NomeProduto varchar(100),
+    Retirado int,
+    DataRetirada datetime2(7),
     Constraint PkBase primary key (IdDevedor, IdTitulo)
 );

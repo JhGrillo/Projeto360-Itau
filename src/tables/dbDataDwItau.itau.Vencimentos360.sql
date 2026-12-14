@@ -14,5 +14,6 @@ Create table dbDataDwItau.itau.Vencimentos360 (
 	DataAprovacaoProposta datetime,
 	StatusAcordo varchar(64),
 	DataCancelamento datetime,
-	IdOrigemAcordo char(2)
+	IdOrigemAcordo char(2),
+	DataHoraAtualizacao datetime2(7)
 );

@@ -1,251 +1,315 @@
-Create or Alter procedure itau.ProcBaseMailing360 as
+USE [dbDataDwItau]
+GO
+/****** Object:  StoredProcedure [itau].[ProcAcordos360]    Script Date: 14/12/2026 14:47:44 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
 
-----------------------------> Descrição da procedure
+ALTER   procedure [itau].[ProcAcordos360]
+    @DataReprocessamento date = null  /* opcional: reprocessa uma data específica */
+as
+
+------------------------------> Descrição da procedure
 
 /*
 	Padrão de escrita: PascalCase
 	Nome: ProcAcordos360
+	Origem: misitau.misitau.dbo.Acordos, TiposAcordos, StatusAcordos, OrigensAcordos, AcordosParcelasNegociadas, AcordosParcelasPagar, Usuarios
+	Destino: itau.Acordos360
+	Estratégia: Incremental do dia (acordos incluídos hoje, na foto do dia da inclusão) + atualização de status/cancelamento
+				dos acordos já gravados. Acordo com vários títulos repete a parcela em cada título.
 	DataCriação: 07/08/2026
 	Criado por: Leonardo Matheus Talarico
-	DataAtualização: 17/08/2026
-	Atualizado por: João Henrique Cavalheiro Grillo
+	DataAtualização: 12/08/2026
+	Atualizado por: Leonardo Matheus Talarico
 
 	Descrição atualização: (Data, Atualizado por, Descrição, git)
 
 	12/08/2026 Leonardo Matheus Talarico: Foi atualizado a forma que as informações de IdOrigemAcordos eram inseridas na tabela, para garantir uma boa performance nas jobs.
 
-	17/08/2026 João Henrique Cavalheiro Grillo: Realizado o refatoramento da procedure, consolidando no carregamento dos dados as informações, e retirando updates que estava prejudicando
-	o tempo de execução.
+	17/08/2026 João Henrique Cavalheiro Grillo: Realizado o refatoramento da procedure, consolidando o carregamento dos dados, e retirando updates que estavam prejudicando o
+	tempo de execução.
 */
 
-----------------------------> Definições de variaveis e controles de ambiente
+------------------------------> Definições de variaveis e controles de ambiente
 
 Set Nocount On;
+Set Xact_Abort On;
 
-Declare @NomeProcedure varchar(128) = 'ProcBaseMailing360',
+Declare @NomeProcedure varchar(128) = Object_name(@@Procid),
+        @NomeTabela varchar(128) = 'itau.Acordos360',
         @Etapa varchar(100) = 'Inicio',
-		@UltimaAtualizacao datetime,
         @IdExecucao int,
-        @LinhasOrigem int,
-        @LinhasInseridas int,
-        @LinhasAtualizadas int,
-        @LinhasTotaisDestino int,
-        @DataHoraInicio datetime = Getdate(),
-        @DataHoraFim datetime,
+        @DataRef date = Coalesce(@DataReprocessamento, Convert(date, Getdate())),
+        @LinhasOrigem int = 0,
+        @LinhasInseridas int = 0,
+        @LinhasAtualizadas int = 0,
+        @LinhasDescartadas int = 0,
         @MensagemErro varchar(max),
         @NumeroErro int,
         @LinhaErro int;
 
 /* Inicia o controle de logs */
-Exec dbDataDwItau.log.ProcControles
+Exec log.ProcControles
     @TipoLog = 'Execucao',
     @NomeProcedure = @NomeProcedure,
-    @DataHoraInicio = @DataHoraInicio,
     @StatusExecucao = 'Executando',
-    @IdExecucao = @IdExecucao OUTPUT;
+    @IdExecucao = @IdExecucao Output;
 
 Begin Try
 
-------------------------------> Criação de tabelas
+------------------------------> Validação do controle de carga
+
+Set @Etapa = 'Validacao do controle de carga';
+
+If not exists (Select 1 From etl.ControleCarga Where NomeTabela = @NomeTabela)
+    Throw 50001, 'Tabela não cadastrada em etl.ControleCarga.', 1;
+
+------------------------------> Validação da foto do dia
+
+Set @Etapa = 'Validacao da foto do dia';
+
+/* As tabelas filhas dependem do IdBase: sem a foto do dia (pan.ProcBase360) não há o que ligar */
+If not exists (Select 1 From itau.Base360 Where Data = @DataRef)
+    Throw 50006, 'itau.Base360 sem foto do dia: execute pan.ProcBase360 antes.', 1;
+
+--------------------------------> Criacao de tabelas temporarias
 
 Set @Etapa = 'Criacao das tabelas temporarias';
 
---- | Base
-
-If Object_id('Tempdb..#Base') Is not null Drop table #Base;
-Create table #Base (
+Drop table if exists #Acordos;
+Create table #Acordos (
+	IdAcordos int,
 	IdBase int,
 	Data datetime,
-	CodigoReferencia smallint,
-	IdDevedor int,
-	IdTitulo int
-);
-
---- | Mailing
-
-If Object_id('Tempdb..#Mailing') Is not null Drop table #Mailing;
-Create table #Mailing (
-	IdDevedor int,
-	IdCarteira int,
-	CodigoReferencia smallint,
-	IdRetirada int
-);
-
---- | MailingFinal
-
-If Object_id('Tempdb..#MailingFinal') Is not null Drop table #MailingFinal;
-Create table #MailingFinal (
-	IdBase int,
-	Data datetime,
+	IdAcordo int,
+	TipoAcordo varchar(32),
 	IdDevedor int,
 	IdTitulo int,
-	IdRetirada int
+	Plano int,
+	NumeroParcela int,
+	Valor money,
+	Referencia varchar(64),
+	DataInclusao datetime,
+	Proposta char(1),
+	DataAprovacaoProposta datetime,
+	StatusAcordo varchar(64),
+	DataCancelamento datetime,
+	IdOrigemAcordo char(2)
 );
 
-------------------------------> Insere dados em tabelas
+------------------------------> Carga das tabelas temporarias
+
+Set @Etapa = 'Carga das tabelas temporarias';
 
 --- | Base
 
-Insert into #Base (
-					IdBase,
-					Data,
-					CodigoReferencia,
-					IdDevedor,
-					IdTitulo
-				)
-Select
-	IdBase,
-	Data,
-	CodigoReferencia,
-	IdDevedor,
-	IdTitulo
-From dbDataDwItau.itau.Base360 With(nolock)
+Insert into #Acordos With(Tablock) (
+									IdAcordo,
+									TipoAcordo,
+									IdDevedor,
+									IdTitulo,
+									Plano,
+									NumeroParcela,
+									Valor,
+									Referencia,
+									DataInclusao,
+									Proposta,
+									DataAprovacaoProposta,
+									StatusAcordo,
+									DataCancelamento,
+									IdOrigemAcordo	
+								   )
+Select distinct
+	a.IdAcordo,
+	b.TipoAcordo,
+	a.IdDevedor,
+	c.IdTitulo,
+	a.Plano,
+	d.NumeroParcela,
+	d.Valor,
+	e.Referencia,
+	a.DataInclusao,
+	a.Proposta,
+	a.DataAprovacaoProposta,
+	f.StatusAcordo,
+	a.DataCancelamento,
+	g.IdOrigemAcordo	
+From misitau.misitau.dbo.Acordos a With(nolock)
+Inner join misitau.misitau.dbo.TiposAcordos b With(nolock) on a.IdTipoAcordo = b.IdTipoAcordo
+Inner join misitau.misitau.dbo.AcordosParcelasNegociadas c With(nolock) on a.IdAcordo = c.IdAcordo
+Inner join misitau.misitau.dbo.AcordosParcelasPagar d With(nolock) on a.IdAcordo = d.IdAcordo
+Inner join misitau.misitau.dbo.Usuarios e With(nolock) on a.IdNegociadorResponsavel = e.IdUsuario
+Inner join misitau.misitau.dbo.StatusAcordos f With(nolock) on a.IdStatusAcordo = f.IdStatusAcordo
+left join (Select 
+			  o.IdAcordo,
+			  Max(o.IdOrigemAcordo) as IdOrigemAcordo
+		   From 
+			  misitau.misitau.dbo.OrigemAcordos o With(nolock)
+		   Group by
+			  o.IdAcordo) g on g.IdAcordo = a.IdAcordo
 Where
-	Data >= Convert(date,Getdate());
+	a.DataInclusao >= @DataRef
+	or a.DataCancelamento >= @DataRef
+	or a.DataAprovacaoProposta >= @DataRef;
 
-/*
-	Criação de index não clusterizado
-	Obs: Feito fora de etapa pois favorece no carregamento de dados na tabela final
-*/
+Set @LinhasOrigem = @@Rowcount;
 
-Create nonclustered index IxBase on #Base (IdDevedor, CodigoReferencia) Include (Data, IdTitulo);
-
---- | Mailing
-
-Insert into #Mailing (
-					IdDevedor,
-					IdCarteira,
-					CodigoReferencia,
-					IdRetirada
-					)
-Select
-	a.IdDevedor,
-	a.IdCarteira,
-	b.CodigoReferencia,
-	a.IdRetirada
-From misitau.misitau.dbo.Mailing a With(nolock)
-Inner join misitau.misitau.dbo.Carteiras b With(nolock) on a.IdCarteira = b.IdCarteira;
-
-Set @LinhasOrigem += @@RowCount;
-
-/*
-	Criação de index não clusterizado
-	Obs: Feito fora de etapa pois favorece no carregamento de dados na tabela final
-*/
-
-Create nonclustered index IxMailing on #Mailing (IdDevedor, CodigoReferencia) Include (IdRetirada);
-
---- | Mailing final
-
-Insert into #MailingFinal (
-							IdBase,
-							Data,
-							IdDevedor,
-							IdTitulo,
-							IdRetirada
-						)
-Select
-	b.IdBase,
-	b.Data,
-	a.IdDevedor,
-	b.IdTitulo,
-	a.IdRetirada
-From #Mailing a
-Inner join #Base b on a.IdDevedor = b.IdDevedor
-				      and a.CodigoReferencia = b.CodigoReferencia;
-
-/*
-	Criação de index não clusterizado
-	Obs: Feito fora de etapa pois favorece no carregamento de dados na tabela final
-*/
-
-Create nonclustered index IxMailingFinal on #MailingFinal (IdBase) Include (Data, IdDevedor, IdTitulo, IdRetirada);
+Create clustered index IxAcordos on #Acordos (IdAcordo, NumeroParcela, IdTitulo);
 
 ------------------------------> Persistencia final
 
 Set @Etapa = 'Persistencia final';
 
---- | Tabela fisica
-
-Insert into dbDataDwItau.itau.BaseMailing360 (
-											IdBase,
-											Data,
-											IdDevedor,
-											IdTitulo,
-											IdRetirada
-											)
+/* Acordos incluídos hoje sem título/devedor na foto do dia (não geram IdBase) */
 Select
-	IdBase,
-	Data,
-	IdDevedor,
-	IdTitulo,
-	IdRetirada
-From #MailingFinal a
+    @LinhasDescartadas = Count(*)
+From #Acordos a
 Where
-	Not exists (Select 1
-				From dbDataDwItau.itau.BaseMailing360 b With(nolock)
-				Where
-					a.IdBase = b.IdBase);
+    a.DataInclusao >= @DataRef
+    and Not exists (Select 1
+                    From itau.Base360 b
+                    Where 
+                        b.Data = Convert(date, a.DataInclusao)
+                        and b.IdDevedor = a.IdDevedor
+                        and b.IdTitulo = a.IdTitulo);
+
+Begin Transaction;
+
+--- | Novos: incluídos hoje, ligados à foto do dia da inclusão
+
+Insert into dbDataDwItau.itau.Acordos360 (
+										  IdBase,
+										  Data,
+										  IdAcordo,
+										  TipoAcordo,
+										  IdDevedor,
+										  IdTitulo,
+										  Plano,
+										  NumeroParcela,
+										  Valor,
+										  Referencia,
+										  Proposta,
+										  DataAprovacaoProposta,
+										  StatusAcordo,
+										  DataCancelamento,
+										  IdOrigemAcordo
+										 )
+Select 
+	a.IdBase,
+	a.Data,
+	a.IdAcordo,
+	a.TipoAcordo,
+	a.IdDevedor,
+	a.IdTitulo,
+	a.Plano,
+	a.NumeroParcela,
+	a.Valor,
+	a.Referencia,
+	a.Proposta,
+	a.DataAprovacaoProposta,
+	a.StatusAcordo,
+	a.DataCancelamento,
+	a.IdOrigemAcordo
+From #Acordos a
+inner join itau.Base360 b on b.Data = Convert(date, a.DataInclusao)
+							 and b.IdDevedor = a.IdDevedor
+							 and b.IdTitulo = a.IdTitulo
+Where 
+	a.DataInclusao >= @DataRef
+	and Not exists (Select 1
+					From dbDataDwItau.itau.Acordos360 b
+					Where 
+						a.IdBase = b.IdBase
+						and a.IdAcordo = b.IdAcordo
+						and a.NumeroParcela = b.NumeroParcela);
 
 Set @LinhasInseridas = @@RowCount;
 
-------------------------------> Atualizacao de dados
-
-Set @Etapa = 'Atualizacao de dados';
-
---- | Atualiza campos da tabela fisica
+--- | Alterados: qualquer acordo já gravado, de qualquer dia
 
 Update a
-Set a.IdRetirada = b.IdRetirada
-From dbDataDwItau.itau.BaseMailing360 a With(nolock)
-Inner join #MailingFinal b With(nolock) on a.IdBase = b.IdBase
+Set a.Proposta = b.Proposta,
+	a.DataAprovacaoProposta = b.DataAprovacaoProposta,
+	a.StatusAcordo = b.StatusAcordo,
+	a.DataCancelamento = b.DataCancelamento,
+	a.IdOrigemAcordo = b.IdOrigemAcordo,
+	a.DataAtualizacao = Getdate()
+From dbDataDwItau.itau.Acordos360 a With(nolock)
+Inner join #Acordos b With(nolock) on a.IdBase = b.IdBase
+									  and a.IdAcordo = b.IdAcordo
+									  and a.NumeroParcela = b.NumeroParcela
 Where
-	Isnull(a.IdRetirada,0) <> Isnull(b.IdRetirada,0);
+    Exists (Select a.Proposta, a.DataAprovacaoProposta, a.StatusAcordo, a.DataCancelamento, a.IdOrigemAcordo
+            Except
+            Select b.Proposta, b.DataAprovacaoProposta, b.StatusAcordo, b.DataCancelamento, b.IdOrigemAcordo)
 
-Set @LinhasAtualizadas += @@RowCount;
-Set @LinhasTotaisDestino = @LinhasInseridas + isnull(@LinhasAtualizadas, 0);
-Set @DataHoraFim = Getdate();
+Set @LinhasAtualizadas = @@RowCount;
 
-/* Grava volumetria controles de log */
-Exec dbDataDwItau.log.ProcControles
+--- | Atualiza o controle de carga na mesma transação (dado e controle andam juntos)
+
+Update etl.ControleCarga
+Set UltimaDataAtualizacao = Case 
+                                when @DataRef > Isnull(Convert(date, UltimaDataAtualizacao), '19000101')
+                                then Convert(datetime2(3), @DataRef)
+                                else UltimaDataAtualizacao 
+                            end,
+    DataUltimaCarga = Getdate(),
+    IdUltimaExecucao = @IdExecucao
+Where
+    NomeTabela = @NomeTabela;
+
+Commit Transaction;
+
+------------------------------> Controles de log
+
+Set @Etapa = 'Controles de log';
+
+/* Grava volumetria (LinhasTotaisDestino é calculado pela log.ProcControles) */
+Exec log.ProcControles
     @TipoLog = 'Volumetria',
     @IdExecucao = @IdExecucao,
-    @NomeTabelaOrigem = 'misitau.dbo.Mailing',
-    @NomeTabelaDestino = 'dbDataDWItau.itau.BaseMailing360',
+    @NomeTabelaOrigem = 'misitau.dbo.Acordos',
+    @NomeTabelaDestino = @NomeTabela,
     @LinhasOrigem = @LinhasOrigem,
     @LinhasInseridas = @LinhasInseridas,
-    @LinhasTotaisDestino = @LinhasTotaisDestino;
+    @LinhasAtualizadas = @LinhasAtualizadas,
+    @LinhasDescartadas = @LinhasDescartadas;
 
 /* Finaliza execução controles de log concluido */
-Exec dbDataDwItau.[log].ProcControles
+Exec log.ProcControles
     @TipoLog = 'Atualizacao',
     @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
     @StatusExecucao = 'Concluida';
 
-End try
+End Try
 Begin Catch
 
-Set @MensagemErro = Error_message();
-Set @NumeroErro = Error_number();
-Set @LinhaErro = Error_line()
+    If @@Trancount > 0 Rollback Transaction;
 
-/* Finalizacao execução de log erro */
-Set @DataHoraFim = Getdate();
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Atualizacao',
-    @IdExecucao = @IdExecucao,
-    @DataHoraFim = @DataHoraFim,
-    @StatusExecucao = 'Erro';
+    Select
+        @MensagemErro = Error_message(),
+        @NumeroErro = Error_number(),
+        @LinhaErro = Error_line();
 
-/* Execução log erro */
-Exec dbDataDwItau.[log].ProcControles
-    @TipoLog = 'Erro',
-    @IdExecucao = @IdExecucao,
-    @NomeProcedure = @NomeProcedure,
-    @MensagemErro = @MensagemErro,
-    @NumeroErro = @NumeroErro,
-    @LinhaErro = @LinhaErro,
-    @EtapaErro = @Etapa;
+    /* Finalizacao execução de log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Atualizacao',
+        @IdExecucao = @IdExecucao,
+        @StatusExecucao = 'Erro';
+
+    /* Execução log erro */
+    Exec log.ProcControles
+        @TipoLog = 'Erro',
+        @IdExecucao = @IdExecucao,
+        @NomeProcedure = @NomeProcedure,
+        @MensagemErro = @MensagemErro,
+        @NumeroErro = @NumeroErro,
+        @LinhaErro = @LinhaErro,
+        @EtapaErro = @Etapa;
+
+    /* Propaga o erro: o orquestrador precisa saber que falhou */
+    Throw;
 
 End Catch;
